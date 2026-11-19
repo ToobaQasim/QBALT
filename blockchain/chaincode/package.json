@@ -1,0 +1,16 @@
+{
+  "name": "iomt-chaincode",
+  "version": "7.0.0",
+  "description": "QBALT IoMT Smart Contract for Hyperledger Fabric",
+  "main": "index.js",
+  "engines": {
+    "node": ">=12"
+  },
+  "scripts": {
+    "start": "fabric-chaincode-node start"
+  },
+  "dependencies": {
+    "fabric-contract-api": "~2.5.0",
+    "fabric-shim": "~2.5.0"
+  }
+}

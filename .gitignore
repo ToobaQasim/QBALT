@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.eggs/
+
+# Large output files
+extra/
+
+# Generated data (re-generate with scripts)
+data/keys/*.json
+data/results/*.json
+*.tar.gz
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+
+# Package locks (optional, uncomment to track)
+# package-lock.json
+report.html

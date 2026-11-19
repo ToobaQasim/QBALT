@@ -1,0 +1,33 @@
+test:
+  name: IoMT Blockchain Benchmark
+  description: Performance benchmarks for QBALT IoMT smart contract
+  workers:
+    number: 1
+  rounds:
+    - label: register-device
+      description: Register IoMT devices on the blockchain
+      txNumber: 50
+      rateControl:
+        type: fixed-rate
+        opts:
+          tps: 10
+      workload:
+        module: workload/registerDevice.js
+    - label: submit-transaction
+      description: Submit aggregate signature transactions
+      txNumber: 50
+      rateControl:
+        type: fixed-rate
+        opts:
+          tps: 5
+      workload:
+        module: workload/submitTransaction.js
+    - label: read-transaction
+      description: Query stored transactions
+      txNumber: 100
+      rateControl:
+        type: fixed-rate
+        opts:
+          tps: 20
+      workload:
+        module: workload/readTransaction.js

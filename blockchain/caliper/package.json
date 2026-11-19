@@ -1,0 +1,11 @@
+{
+  "name": "iomt-caliper",
+  "version": "1.0.0",
+  "description": "QBALT Hyperledger Caliper Benchmarks",
+  "private": true,
+  "dependencies": {
+    "@hyperledger/caliper-cli": "^0.5.0",
+    "@hyperledger/caliper-fabric": "^0.5.0",
+    "@hyperledger/caliper-core": "^0.5.0"
+  }
+}
