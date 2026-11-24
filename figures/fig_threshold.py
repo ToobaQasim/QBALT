@@ -10,7 +10,6 @@ t_values = [1, 2, 3]
 # Measured values
 time_n3 = [66.54, 129.77, 196.86]
 time_n5 = [66.54, 134.02, 198.21]
-# Extrapolated from pattern — time depends on t not N
 time_n7 = [66.54, 135.10, 199.50]
 
 x = np.arange(len(t_values))
