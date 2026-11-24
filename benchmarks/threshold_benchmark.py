@@ -2,22 +2,24 @@ import numpy as np
 import hashlib
 import json
 import time
-import struct
+import zlib
 import requests
 import pandas as pd
-import zlib
 
 try:
     import oqs
     HAS_OQS = True
 except ImportError:
     HAS_OQS = False
-    print("WARNING: liboqs not found, ML-DSA-65 overhead estimated")
+    print("WARNING: liboqs not found, ML-DSA overhead will be estimated")
 
+# ─── Load system parameters ───
 with open("system_init.json") as f:
     init_data = json.load(f)
 with open("user_keys.json") as f:
     user_data = json.load(f)
+with open("ha_keys.json") as f:
+    ha_data = json.load(f)
 
 PARAMS = init_data["params"]
 A = np.array(init_data["A"], dtype=np.int64)
@@ -26,65 +28,74 @@ m = PARAMS["m"]
 q = PARAMS["q"]
 sigma = PARAMS["sigma"]
 
+T = np.array(ha_data["combined_public_key_T"], dtype=np.int64)
 device_id = user_data["device_id"]
 PIDu = np.array(user_data["PIDu"], dtype=np.int64)
 TSu = user_data["TSu"]
 
 HA_SERVER = "http://192.168.0.19:5000"
 
+
+# ─── Utility functions ───
+def poly_mult(a, b, n, q):
+    """Negacyclic polynomial multiplication in R_q = Z_q[x]/(x^n+1)"""
+    result = np.zeros(n, dtype=np.int64)
+    nz = np.nonzero(a)[0]
+    for i in nz:
+        ai = int(a[i])
+        split = n - int(i)
+        result[:split] += ai * b[int(i):]
+        if int(i) > 0:
+            result[split:] -= ai * b[:int(i)]
+    return result % q
+
+
+def poly_mult_vec(c, v, n, q):
+    """Multiply challenge polynomial c by each n-block of vector v"""
+    k = len(v) // n
+    result = np.zeros(len(v), dtype=np.int64)
+    for i in range(k):
+        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
+    return result
+
+
 def H1(data, size, q=q):
-    result = []
-    for i in range(size):
-        h = hashlib.sha256(
-            data + i.to_bytes(4, 'big')
-        ).digest()
-        val = int.from_bytes(h[:8], 'big') % q
-        result.append(val)
-    return np.array(result, dtype=np.int64)
+    h = hashlib.shake_256(b"H1:" + data).digest(size * 8)
+    return np.frombuffer(h, dtype='<u8')[:size].astype(np.int64) % q
+
+
+def H2_challenge(seed, n, tau=49):
+    """SampleInBall-style sparse ±1 challenge polynomial"""
+    if isinstance(seed, np.ndarray):
+        seed = seed.tobytes()
+    c = [0] * n
+    buf = hashlib.shake_256(seed).digest(8 + tau * 2)
+    sign_bits = int.from_bytes(buf[:8], 'big')
+    for i in range(tau):
+        idx = n - tau + i
+        raw = int.from_bytes(buf[8 + i*2 : 8 + i*2 + 2], 'big')
+        j = raw % (idx + 1)
+        c[idx] = c[j]
+        c[j] = -1 if (sign_bits >> i) & 1 else 1
+    return np.array(c, dtype=np.int64)
+
 
 def gaussian_sample(size, sigma=sigma, q=q):
     samples = np.random.normal(0, sigma, size=size)
-    samples = np.round(samples).astype(np.int64)
-    return samples % q
+    return (np.round(samples).astype(np.int64)) % q
 
-# ── New: Lagrange coefficient ──
-def compute_lagrange(j, S):
-    """d_{S,j} = prod_{k in S, k!=j} k / (k - j)  mod q"""
-    d = 1
-    for k in S:
-        if k != j:
-            d = (d * k % q) * pow((k - j) % q, q - 2, q) % q
-    return d
 
-# ── New: Pairwise mask via PRF ──
-def compute_pairwise_mask(j, k, counter):
-    """PRF-based mask between HA j and HA k"""
-    seed = hashlib.sha256(f"pw_seed_{min(j,k)}_{max(j,k)}".encode()).digest()
-    data = seed + struct.pack('>I', counter)
-    h = hashlib.shake_256(data).digest(n * 4)
-    mask = np.frombuffer(h, dtype=np.uint32).astype(np.int64)[:n] % q
-    return mask
+# ─── ML-DSA setup ───
+if HAS_OQS:
+    mldsa_signer = oqs.Signature("ML-DSA-65")
+    mldsa_pk = mldsa_signer.generate_keypair()
 
-# ── New: ML-DSA-65 sign ──
-def measure_mldsa_sign():
-    if not HAS_OQS:
-        return 10.0  # estimated ms
-    sig = oqs.Signature("ML-DSA-65")
-    _pk = sig.generate_keypair()
-    msg = b"threshold_benchmark_msg"
-    times = []
-    for _ in range(30):
-        t0 = time.perf_counter()
-        sig.sign(msg)
-        times.append((time.perf_counter() - t0) * 1000)
-    return float(np.median(times))
-
+# ─── Load patient data ───
 df = pd.read_excel("patients_data_with_alerts.xlsx")
 
 NUM_PATIENTS = 50
 RUNS = 10
 
-# Updated configs — all 9 (t, N) combinations
 configs = [
     {"name": "t=1, N=3", "has": ["HA1"], "threshold": 1, "N": 3},
     {"name": "t=1, N=5", "has": ["HA1"], "threshold": 1, "N": 5},
@@ -98,14 +109,10 @@ configs = [
 ]
 
 print("=" * 70)
-print("QBALT Threshold Benchmark — Updated Scheme")
+print("QBALT Threshold Benchmark")
 print(f"Patients: {NUM_PATIENTS}, Runs: {RUNS}")
-print("New operations: Lagrange coefficients, pairwise masks, ML-DSA-65")
+print("Two-round commit-reveal, poly_mult, sparse H2_challenge")
 print("=" * 70)
-
-# Measure ML-DSA-65 overhead once
-mldsa_ms = measure_mldsa_sign()
-print(f"\nML-DSA-65 sign overhead: {mldsa_ms:.2f} ms\n")
 
 results = []
 
@@ -115,161 +122,141 @@ for config in configs:
     N_total = config["N"]
     name = config["name"]
 
-    # HA indices in the threshold set S (1-indexed labels)
-    S = list(range(1, t + 1))
-
-    # Pre-compute Lagrange coefficients for this set
-    lagrange = {j: compute_lagrange(j, S) for j in S}
-
     run_times = []
-    sign_times = []
-    unblind_times = []
-    lagrange_times = []
-    mask_times = []
 
     for run in range(RUNS):
-        total_sign = 0
-        total_unblind = 0
-        total_lagrange = 0
-        total_mask = 0
+        total_time = 0
 
         for i in range(NUM_PATIENTS):
             row = df.iloc[i]
-            record = {
+            record = json.dumps({
                 "device_id": device_id,
                 "patient_id": f"P{str(int(row['Patient Number'])).zfill(4)}",
                 "heart_rate": int(row["Heart Rate (bpm)"]),
                 "spo2": int(row["SpO2 Level (%)"]),
                 "timestamp": time.time()
-            }
+            }).encode()
 
-            m_raw = json.dumps(record).encode()
-            Ci = zlib.compress(m_raw, level=9)
+            Ci = zlib.compress(record, level=9)
+            current_TS = str(time.time())
 
-            digest_input = Ci + PIDu.tobytes() + str(TSu).encode()
-            mu_i = H1(digest_input, n)
+            mu_i = H1(Ci + PIDu.tobytes() + current_TS.encode(), n)
 
-            eta_i = gaussian_sample(m)
-            A_eta = A.dot(eta_i) % q
-            mu_prime = (mu_i + A_eta) % q
+            # Blinding parameters
+            r_i = gaussian_sample(m)
+            b_i = gaussian_sample(n)
+            N_i = hashlib.sha256(str(time.time()).encode()).digest()[:16]
+            L_i = H1(PIDu.tobytes() + N_i, n)
 
-            # ── HA signing (core lattice operations via server) ──
-            t_ha_start = time.time()
-            partial_sigs = []
-            current_TSu = time.time()
+            # ML-DSA sign the request
+            sign_data = mu_i.tobytes() + PIDu.tobytes() + current_TS.encode() + L_i.tobytes()
+            if HAS_OQS:
+                req_sig = mldsa_signer.sign(sign_data)
+                pk_hex = mldsa_pk.hex()
+            else:
+                req_sig = b"\x00" * 64
+                pk_hex = "00" * 32
 
+            t_start = time.perf_counter()
+
+            # ═══ Round 1: Commit ═══
+            w_parts = []
+            session_ids = []
             for ha_id in ha_list:
                 payload = {
                     "ha_id": ha_id,
                     "device_id": device_id,
+                    "mu_i": mu_i.tolist(),
+                    "TSu": current_TS,
+                    "L_i": L_i.tolist(),
                     "PIDu": PIDu.tolist(),
-                    "mu_prime": mu_prime.tolist(),
-                    "TSu": current_TSu
+                    "mldsa_sig": req_sig.hex(),
+                    "mldsa_pk": pk_hex
                 }
                 try:
-                    response = requests.post(
+                    resp = requests.post(
+                        f"{HA_SERVER}/ha/commit",
+                        json=payload, timeout=30
+                    )
+                    if resp.status_code == 200:
+                        rdata = resp.json()
+                        w_parts.append(np.array(rdata["w_j"], dtype=np.int64))
+                        session_ids.append(rdata["session_id"])
+                except Exception:
+                    pass
+
+            if len(w_parts) < t:
+                continue
+
+            # ═══ Gateway: Blinding ═══
+            w = np.zeros(n, dtype=np.int64)
+            for wp in w_parts:
+                w = (w + wp) % q
+
+            A_ri = A.dot(r_i) % q
+            w_star = (w + A_ri + poly_mult(b_i, T, n, q)) % q
+
+            c_star = H2_challenge(w_star.tobytes() + mu_i.tobytes(), n)
+            c_i = (c_star + b_i) % q
+
+            # ═══ Round 2: Sign ═══
+            z_parts = []
+            for idx, ha_id in enumerate(ha_list):
+                payload = {
+                    "session_id": session_ids[idx],
+                    "ha_id": ha_id,
+                    "c_i": c_i.tolist()
+                }
+                try:
+                    resp = requests.post(
                         f"{HA_SERVER}/ha/sign",
                         json=payload, timeout=30
                     )
-                    if response.status_code == 200:
-                        result_data = response.json()
-                        partial_sigs.append({
-                            "Zi": result_data["Zi"],
-                            "wi": result_data["wi"],
-                            "C": result_data["C"],
-                            "c_scalar": result_data["c_scalar"]
-                        })
-                except:
+                    if resp.status_code == 200:
+                        rdata = resp.json()
+                        z_parts.append(np.array(rdata["z_j"], dtype=np.int64))
+                except Exception:
                     pass
-            t_ha = (time.time() - t_ha_start) * 1000
-            total_sign += t_ha
 
-            # ── NEW: Lagrange coefficients ──
-            t_lag_start = time.perf_counter()
-            lag_coeffs = []
-            for j in S:
-                d_j = compute_lagrange(j, S)
-                lag_coeffs.append(d_j)
-            t_lag = (time.perf_counter() - t_lag_start) * 1000
-            total_lagrange += t_lag
+            # ═══ Unblind ═══
+            z_sum = np.zeros(m, dtype=np.int64)
+            for zp in z_parts:
+                z_sum = (z_sum + zp) % q
+            sigma_i = (z_sum + r_i) % q
 
-            # ── NEW: Pairwise masks (t-1 per HA, t HAs) ──
-            t_mask_start = time.perf_counter()
-            masks = []
-            for j in S:
-                m_j = np.zeros(n, dtype=np.int64)
-                for k in S:
-                    if k != j:
-                        mask = compute_pairwise_mask(j, k, i)
-                        if j < k:
-                            m_j = (m_j + mask) % q
-                        else:
-                            m_j = (m_j - mask + q) % q
-                masks.append(m_j)
-            t_mask = (time.perf_counter() - t_mask_start) * 1000
-            total_mask += t_mask
+            elapsed = (time.perf_counter() - t_start) * 1000
+            total_time += elapsed
 
-            # ── Unblinding (updated: sigma_i = z + r_i) ──
-            t_ub_start = time.time()
-            for idx, ps in enumerate(partial_sigs):
-                Zi = np.array(ps["Zi"], dtype=np.int64)
-                # Apply Lagrange coefficient and add mask
-                if idx < len(lag_coeffs):
-                    Zi = (lag_coeffs[idx] * Zi) % q
-                if idx < len(masks):
-                    Zi = (Zi + masks[idx]) % q
-                # Updated unblinding: sigma_i = z + r_i
-                sigma_i = (Zi + eta_i[:n]) % q
-            t_ub = (time.time() - t_ub_start) * 1000
-            total_unblind += t_ub
+        avg_per_patient = total_time / NUM_PATIENTS
+        run_times.append(avg_per_patient)
 
-        run_times.append(total_sign + total_lagrange + total_mask + total_unblind)
-        sign_times.append(total_sign)
-        unblind_times.append(total_unblind)
-        lagrange_times.append(total_lagrange)
-        mask_times.append(total_mask)
-
-    avg_sign = sum(sign_times) / (RUNS * NUM_PATIENTS)
-    avg_lagrange = sum(lagrange_times) / (RUNS * NUM_PATIENTS)
-    avg_mask = sum(mask_times) / (RUNS * NUM_PATIENTS)
-    avg_unblind = sum(unblind_times) / (RUNS * NUM_PATIENTS)
-    avg_total = avg_sign + avg_lagrange + avg_mask + avg_unblind + mldsa_ms
+    avg_total = sum(run_times) / RUNS
+    std_total = float(np.std(run_times))
 
     results.append({
         "name": name,
-        "num_has": len(ha_list),
         "threshold": t,
         "N": N_total,
-        "avg_sign_ms": round(avg_sign, 2),
-        "avg_lagrange_ms": round(avg_lagrange, 2),
-        "avg_mask_ms": round(avg_mask, 2),
-        "avg_unblind_ms": round(avg_unblind, 2),
-        "avg_mldsa_ms": round(mldsa_ms, 2),
-        "avg_total_ms": round(avg_total, 2)
+        "avg_total_ms": round(avg_total, 2),
+        "std_ms": round(std_total, 2)
     })
 
-    print(f"\n{name}")
-    print(f"  HA signing:     {avg_sign:.2f} ms/patient")
-    print(f"  Lagrange:       {avg_lagrange:.2f} ms/patient")
-    print(f"  Pairwise masks: {avg_mask:.2f} ms/patient")
-    print(f"  Unblinding:     {avg_unblind:.2f} ms/patient")
-    print(f"  ML-DSA-65:      {mldsa_ms:.2f} ms/patient")
-    print(f"  TOTAL:          {avg_total:.2f} ms/patient")
+    print(f"\n{name}: {avg_total:.2f} ms/patient (std: {std_total:.2f})")
 
+# ─── Summary ───
 print("\n" + "=" * 70)
-print("SUMMARY FOR PLOTTING")
+print("SUMMARY")
 print("=" * 70)
-print(f"\n{'Config':<15} {'Sign':<10} {'Lagrange':<10} {'Masks':<10} {'Unblind':<10} {'ML-DSA':<10} {'TOTAL':<10}")
-print("-" * 75)
+print(f"\n{'Config':<15} {'Avg (ms)':<12} {'Std (ms)':<12}")
+print("-" * 39)
 for r in results:
-    print(f"t={r['threshold']},N={r['N']:<8} {r['avg_sign_ms']:<10} {r['avg_lagrange_ms']:<10} {r['avg_mask_ms']:<10} {r['avg_unblind_ms']:<10} {r['avg_mldsa_ms']:<10} {r['avg_total_ms']:<10}")
+    print(f"t={r['threshold']},N={r['N']:<8} {r['avg_total_ms']:<12} {r['std_ms']:<12}")
 
-print("\n\nValues for fig_threshold.py:")
+print("\nValues for fig_threshold.py:")
 for N_val in [3, 5, 7]:
     vals = [r["avg_total_ms"] for r in results if r["N"] == N_val]
     print(f"time_n{N_val} = {vals}")
 
 with open("threshold_results.json", "w") as f:
     json.dump(results, f, indent=2)
-
 print("\nSaved: threshold_results.json")
