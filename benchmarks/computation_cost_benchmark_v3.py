@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """
 computation_cost_benchmark_v3.py
-QBALT Computational Cost Benchmark (Updated Scheme)
-Optimized:
-  - SHAKE-256 for H1/H2/PRF (hash-to-vector in one call)
-  - Pre-hashed tag for aggregation coefficients
-    (hash 200KB once, clone state for each k)
-  - Efficient byte concatenation with bytearray
-  - Accumulate weighted sums without intermediate mod
+QBALT Computational Cost Benchmark
+Measures: key generation, signing/blinding, aggregation, verification.
+All crypto operations simulated locally on the device.
 """
 
 import numpy as np
@@ -45,40 +41,75 @@ THRESHOLD = 2
 NUM_HAS = 3
 
 print("=" * 60)
-print("QBALT Computation Cost Benchmark v3 (fully optimized)")
+print("QBALT Computation Cost Benchmark v3")
 print("=" * 60)
 print(f"Params: n={n}, m={m}, q={q}, beta={beta}")
 print(f"Threshold: ({THRESHOLD}, {NUM_HAS})")
 print(f"K={K}, Warm-up={WARMUP}, Runs={RUNS}")
 print()
 
-# ─── Optimized hash functions ───
+
+# ─── Crypto primitives ───
+def poly_mult(a, b, n, q):
+    """Negacyclic polynomial multiplication in R_q = Z_q[x]/(x^n+1)"""
+    result = np.zeros(n, dtype=np.int64)
+    nz = np.nonzero(a)[0]
+    for i in nz:
+        ai = int(a[i])
+        split = n - int(i)
+        result[:split] += ai * b[int(i):]
+        if int(i) > 0:
+            result[split:] -= ai * b[:int(i)]
+    return result % q
+
+
+def poly_mult_vec(c, v, n, q):
+    """Multiply challenge polynomial c by each n-block of vector v"""
+    k = len(v) // n
+    result = np.zeros(len(v), dtype=np.int64)
+    for i in range(k):
+        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
+    return result
+
+
 def H1(data, size, q=q):
     """Hash to vector using SHAKE-256"""
     h = hashlib.shake_256(b"H1:" + data).digest(size * 8)
     return np.frombuffer(h, dtype='<u8')[:size].astype(np.int64) % q
 
-def H2(data, size, q=q):
-    """Hash to challenge vector using SHAKE-256"""
-    h = hashlib.shake_256(b"H2:" + data).digest(size * 8)
-    return np.frombuffer(h, dtype='<u8')[:size].astype(np.int64) % q
+
+def H2_challenge(seed, n, tau=49):
+    """SampleInBall-style sparse ±1 challenge polynomial"""
+    if isinstance(seed, np.ndarray):
+        seed = seed.tobytes()
+    c = [0] * n
+    buf = hashlib.shake_256(seed).digest(8 + tau * 2)
+    sign_bits = int.from_bytes(buf[:8], 'big')
+    for i in range(tau):
+        idx = n - tau + i
+        raw = int.from_bytes(buf[8 + i*2 : 8 + i*2 + 2], 'big')
+        j = raw % (idx + 1)
+        c[idx] = c[j]
+        c[j] = -1 if (sign_bits >> i) & 1 else 1
+    return np.array(c, dtype=np.int64)
+
 
 def H3(data):
     return hashlib.sha256(data).digest()
+
 
 def gaussian_sample(size, sigma=sigma_param, q=q):
     samples = np.random.normal(0, sigma, size=size)
     return (np.round(samples).astype(np.int64)) % q
 
+
 def prf_mask(seed, label, size, q=q):
     h = hashlib.shake_256(seed + label).digest(size * 8)
     return np.frombuffer(h, dtype='<u8')[:size].astype(np.int64) % q
 
-def build_tag_hash(w_stars_bytes, mu_bytes_list, K):
-    """Build the aggregation tag and return pre-hashed SHA-256 state.
-    tag = "agg" || w_1*_bytes || mu_1_bytes || ... || w_K*_bytes || mu_K_bytes
-    Returns the hashlib object with the tag digested, ready to .copy() and extend with k.
-    """
+
+def build_agg_tag(w_stars_bytes, mu_bytes_list, K):
+    """Build aggregation tag, return pre-hashed SHA-256 state."""
     h = hashlib.sha256()
     h.update(b"agg")
     for k in range(K):
@@ -86,15 +117,18 @@ def build_tag_hash(w_stars_bytes, mu_bytes_list, K):
         h.update(mu_bytes_list[k])
     return h
 
-def compute_coefficients(tag_hash, K, q=q):
-    """Compute o_k = H3(tag || k) using pre-hashed tag state."""
+
+def compute_agg_coefficients(tag_hash, K, n, tau=49):
+    """Compute K aggregation coefficients as sparse ±1 polynomials."""
     coefficients = []
     for k in range(K):
         hk = tag_hash.copy()
         hk.update(k.to_bytes(4, 'big'))
-        ok = int.from_bytes(hk.digest()[:8], 'big') % q
+        seed = hk.digest()
+        ok = H2_challenge(seed, n, tau)
         coefficients.append(ok)
     return coefficients
+
 
 # ─── Simulate HA keys and pairwise seeds ───
 ha_secrets = [gaussian_sample(m) for _ in range(NUM_HAS)]
@@ -122,12 +156,14 @@ mldsa_signer = oqs.Signature("ML-DSA-65")
 mldsa_pk = mldsa_signer.generate_keypair()
 mldsa_verifier = oqs.Signature("ML-DSA-65")
 
+
 # ════════════════════════════════════════════
 # 1. KEY GENERATION
 # ════════════════════════════════════════════
 print("--- 1. Key Generation ---")
 for _ in range(WARMUP):
-    gaussian_sample(m); A.dot(gaussian_sample(m)) % q
+    gaussian_sample(m)
+    A.dot(gaussian_sample(m)) % q
 
 keygen_times = []
 for _ in range(RUNS):
@@ -137,8 +173,9 @@ for _ in range(RUNS):
     keygen_times.append((time.time() - start) * 1000)
 
 avg_keygen = sum(keygen_times) / RUNS
-std_keygen = np.std(keygen_times)
+std_keygen = float(np.std(keygen_times))
 print(f"  KeyGen: {avg_keygen:.4f} +/- {std_keygen:.4f} ms")
+
 
 # ════════════════════════════════════════════
 # 2. SIGNING / BLINDING (per patient)
@@ -155,7 +192,6 @@ for run in range(WARMUP + RUNS):
     run_mu_i = []
     run_Ci = []
     run_TS = []
-    # Pre-cache tobytes for aggregation phase
     run_w_star_bytes = []
     run_mu_bytes = []
 
@@ -168,16 +204,14 @@ for run in range(WARMUP + RUNS):
 
         start = time.time()
 
-        # Gateway: compress
+        # Gateway: compress and compute mu_i
         Ci = zlib.compress(record, level=9)
-
-        # Gateway: mu_i
         TS = str(time.time())
         mu_i = H1(Ci + PIDu.tobytes() + TS.encode(), n)
 
-        # Gateway: blinding
+        # Gateway: blinding parameters
         r_i = gaussian_sample(m)
-        b_i = int(np.random.randint(1, q))
+        b_i = gaussian_sample(n)
         N_i = os.urandom(16)
         L_i = H1(PIDu.tobytes() + N_i, n)
 
@@ -186,21 +220,35 @@ for run in range(WARMUP + RUNS):
         req_sig = mldsa_signer.sign(sign_data)
 
         # HA threshold signing (simulated locally)
+        # Round 1: Commitments
+        y_vals = []
         w_sum = np.zeros(n, dtype=np.int64)
-        z_sum = np.zeros(m, dtype=np.int64)
-
         for j in S:
+            y_j = gaussian_sample(m)
+            w_j = A.dot(y_j) % q
+            y_vals.append(y_j)
+            w_sum = (w_sum + w_j) % q
+
+        # Gateway: compute blinded commitment and challenge
+        A_ri = A.dot(r_i) % q
+        w_star = (w_sum + A_ri + poly_mult(b_i, T, n, q)) % q
+        c_star = H2_challenge(w_star.tobytes() + mu_i.tobytes(), n)
+        c_i = (c_star + b_i) % q
+
+        # Round 2: Partial signatures
+        z_sum = np.zeros(m, dtype=np.int64)
+        for jdx, j in enumerate(S):
             s_j = ha_secrets[j - 1]
             d_j = lagrange[j]
 
             # HA: ML-DSA verify
             mldsa_verifier.verify(sign_data, req_sig, mldsa_pk)
 
-            # HA: commitment
-            y_j = gaussian_sample(m)
-            w_j = A.dot(y_j) % q
+            # HA: partial signature z_j = y_j + lambda_j * poly_mult_vec(c_i, s_j) + mask
+            cs = poly_mult_vec(c_i, s_j, n, q)
+            z_j = (y_vals[jdx] + d_j * cs) % q
 
-            # HA: pairwise mask
+            # Pairwise mask
             mask_z = np.zeros(m, dtype=np.int64)
             for l in S:
                 if l != j:
@@ -210,24 +258,11 @@ for run in range(WARMUP + RUNS):
                         mask_z = (mask_z + m_z) % q
                     else:
                         mask_z = (mask_z - m_z) % q
+            z_j = (z_j + mask_z) % q
 
-            # HA: partial sig
-            c_scalar = int(H3(w_j.tobytes() + mu_i.tobytes())[0]) % q
-            cd = (c_scalar * d_j) % q
-            z_j = (y_j + cd * s_j + mask_z) % q
-
-            w_sum = (w_sum + w_j) % q
             z_sum = (z_sum + z_j) % q
 
-        # Gateway: blinded commitment
-        A_ri = A.dot(r_i) % q
-        w_star = (w_sum + A_ri + b_i * T) % q
-
-        # Gateway: challenge
-        c_star = H2(w_star.tobytes() + mu_i.tobytes(), n)
-        c_i = (c_star + b_i) % q
-
-        # Gateway: unblind
+        # Gateway: unblind — sigma_i = z_sum + r_i
         sigma_i = (z_sum + r_i) % q
 
         elapsed = (time.time() - start) * 1000
@@ -246,10 +281,10 @@ for run in range(WARMUP + RUNS):
         sign_run_avgs.append(sum(patient_times) / K)
 
 avg_sign = sum(sign_run_avgs) / len(sign_run_avgs)
-std_sign = np.std(sign_run_avgs)
+std_sign = float(np.std(sign_run_avgs))
 print(f"  Sign/Blind per patient: {avg_sign:.4f} +/- {std_sign:.4f} ms")
 
-# Keep last run
+# Keep last run for aggregation / verification
 all_sigma_i = run_sigma_i
 all_w_star = run_w_star
 all_c_star = run_c_star
@@ -259,44 +294,36 @@ all_TS = run_TS
 all_w_star_bytes = run_w_star_bytes
 all_mu_bytes = run_mu_bytes
 
+
 # ════════════════════════════════════════════
 # 3. AGGREGATION (K patients)
-#    Pre-hash tag, clone state for each o_k
 # ════════════════════════════════════════════
 print(f"\n--- 3. Aggregation (K={K}, {RUNS} runs) ---")
 
-# Warm up
 for _ in range(WARMUP):
-    th = build_tag_hash(all_w_star_bytes, all_mu_bytes, K)
-    compute_coefficients(th, K)
+    th = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
+    compute_agg_coefficients(th, K, n)
 
 agg_times = []
 for run in range(RUNS):
     start = time.time()
 
-    # Pre-hash tag (hash 200KB once)
-    tag_hash = build_tag_hash(all_w_star_bytes, all_mu_bytes, K)
+    # Build aggregation tag and compute sparse ±1 coefficients
+    tag_hash = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
+    coefficients = compute_agg_coefficients(tag_hash, K, n)
 
-    # Coefficients (clone + 4 bytes each)
-    coefficients = compute_coefficients(tag_hash, K)
-
-    # Weighted aggregate (accumulate, mod once at end)
-    # q^2 * K = (8.38e6)^2 * 50 = 3.5e15 < 9.2e18 (int64 max)
+    # Weighted aggregate using polynomial multiplication
     sigma_agg = np.zeros(m, dtype=np.int64)
     c_agg = np.zeros(n, dtype=np.int64)
     w_agg = np.zeros(n, dtype=np.int64)
 
     for k in range(K):
         ok = coefficients[k]
-        sigma_agg += ok * all_sigma_i[k]
-        c_agg += ok * all_c_star[k]
-        w_agg += ok * all_w_star[k]
+        sigma_agg = (sigma_agg + poly_mult_vec(ok, all_sigma_i[k], n, q)) % q
+        c_agg = (c_agg + poly_mult(ok, all_c_star[k], n, q)) % q
+        w_agg = (w_agg + poly_mult(ok, all_w_star[k], n, q)) % q
 
-    sigma_agg = sigma_agg % q
-    c_agg = c_agg % q
-    w_agg = w_agg % q
-
-    # h
+    # Hash check
     h = H3(sigma_agg.tobytes() + w_agg.tobytes() + c_agg.tobytes())
 
     # ML-DSA sign submission
@@ -307,71 +334,61 @@ for run in range(RUNS):
     agg_times.append(elapsed)
 
 avg_agg = sum(agg_times) / RUNS
-std_agg = np.std(agg_times)
+std_agg = float(np.std(agg_times))
 print(f"  Aggregation total (K={K}): {avg_agg:.4f} +/- {std_agg:.4f} ms")
 
+
 # ════════════════════════════════════════════
-# 4. VERIFICATION (K patients) — O(K)
-#    Pre-hash tag, per-record H1/H2 with SHAKE
+# 4. VERIFICATION (K patients)
 # ════════════════════════════════════════════
 print(f"\n--- 4. Verification (K={K}, {RUNS} runs) ---")
 
 for _ in range(WARMUP):
-    th = build_tag_hash(all_w_star_bytes, all_mu_bytes, K)
-    compute_coefficients(th, K)
+    th = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
+    compute_agg_coefficients(th, K, n)
     A.dot(sigma_agg) % q
 
 verify_times = []
 for run in range(RUNS):
     start = time.time()
 
-    # Once: ML-DSA verify
+    # ML-DSA verify submission signature
     mldsa_verifier.verify(submit_data, mldsa_submit_sig, mldsa_pk)
 
-    # Pre-hash tag for coefficient recomputation
-    tag_hash_v = build_tag_hash(all_w_star_bytes, all_mu_bytes, K)
+    # Recompute aggregation tag and coefficients
+    tag_hash_v = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
+    coefficients_v = compute_agg_coefficients(tag_hash_v, K, n)
 
-    # Per-record: recompute mu, c*, o + accumulate
+    # Per-record: recompute mu, c*, accumulate weighted c_agg and w_agg
     c_agg_v = np.zeros(n, dtype=np.int64)
     w_agg_v = np.zeros(n, dtype=np.int64)
 
     for k in range(K):
-        # Recompute mu_k
         mu_k = H1(all_Ci[k] + PIDu.tobytes() + all_TS[k].encode(), n)
-        # Recompute c_k*
-        c_star_k = H2(all_w_star_bytes[k] + mu_k.tobytes(), n)
-        # Recompute o_k (from pre-hashed tag)
-        hk = tag_hash_v.copy()
-        hk.update(k.to_bytes(4, 'big'))
-        ok = int.from_bytes(hk.digest()[:8], 'big') % q
+        c_star_k = H2_challenge(all_w_star_bytes[k] + mu_k.tobytes(), n)
+        ok = coefficients_v[k]
+        c_agg_v = (c_agg_v + poly_mult(ok, c_star_k, n, q)) % q
+        w_agg_v = (w_agg_v + poly_mult(ok, all_w_star[k], n, q)) % q
 
-        # Accumulate
-        c_agg_v += ok * c_star_k
-        w_agg_v += ok * all_w_star[k]
-
-    c_agg_v = c_agg_v % q
-    w_agg_v = w_agg_v % q
-
-    # Once: A . sigma_agg
+    # Verification equation: A . sigma_agg - poly_mult(c_agg, T) == w_agg
     A_sig = A.dot(sigma_agg) % q
-
-    # Once: check equation
-    cT = (c_agg_v * T) % q
+    cT = poly_mult(c_agg_v, T, n, q)
     lhs = (A_sig - cT) % q
 
-    # Norm check
+    # Norm check: ||sigma_agg||_inf < beta
     sigma_centered = np.where(sigma_agg > q // 2, sigma_agg - q, sigma_agg)
-    norm_val = np.linalg.norm(sigma_centered)
+    norm_inf = int(np.max(np.abs(sigma_centered)))
 
-    # h check
+    # Hash integrity check
     h_check = H3(sigma_agg.tobytes() + w_agg.tobytes() + c_agg.tobytes())
 
     elapsed = (time.time() - start) * 1000
     verify_times.append(elapsed)
 
 avg_verify = sum(verify_times) / RUNS
-std_verify = np.std(verify_times)
+std_verify = float(np.std(verify_times))
 print(f"  Verification total (K={K}): {avg_verify:.4f} +/- {std_verify:.4f} ms")
+
 
 # ════════════════════════════════════════════
 # SUMMARY
@@ -379,16 +396,16 @@ print(f"  Verification total (K={K}): {avg_verify:.4f} +/- {std_verify:.4f} ms")
 total = avg_keygen + avg_sign + avg_agg + avg_verify
 
 print(f"\n{'='*60}")
-print(f"COMPUTATIONAL COST SUMMARY (v3 fully optimized)")
+print(f"COMPUTATIONAL COST SUMMARY")
 print(f"{'='*60}")
-print(f"{'Operation':<25} {'New (ms)':>10} {'Old (ms)':>10} {'Std':>10}")
-print(f"{'-'*55}")
-print(f"{'Key Generation':<25} {avg_keygen:>10.2f} {'0.75':>10} {std_keygen:>10.4f}")
-print(f"{'Signing/Blinding':<25} {avg_sign:>10.2f} {'5.85':>10} {std_sign:>10.4f}")
-print(f"{'Aggregation':<25} {avg_agg:>10.2f} {'0.44':>10} {std_agg:>10.4f}")
-print(f"{'Verification':<25} {avg_verify:>10.2f} {'0.64':>10} {std_verify:>10.4f}")
-print(f"{'-'*55}")
-print(f"{'Total':<25} {total:>10.2f} {'7.68':>10}")
+print(f"{'Operation':<25} {'Time (ms)':>10} {'Std':>10}")
+print(f"{'-'*45}")
+print(f"{'Key Generation':<25} {avg_keygen:>10.2f} {std_keygen:>10.4f}")
+print(f"{'Signing/Blinding':<25} {avg_sign:>10.2f} {std_sign:>10.4f}")
+print(f"{'Aggregation':<25} {avg_agg:>10.2f} {std_agg:>10.4f}")
+print(f"{'Verification':<25} {avg_verify:>10.2f} {std_verify:>10.4f}")
+print(f"{'-'*45}")
+print(f"{'Total':<25} {total:>10.2f}")
 print(f"{'='*60}")
 print()
 print(f"Comparison:")
@@ -397,7 +414,7 @@ print(f"  PQPP [14]:     78.50 ms")
 print(f"  LCSBHS [13]:  218.30 ms")
 print(f"  Proposed:     {total:>7.2f} ms")
 if total < 26.8:
-    print(f"  -> {26.8/total:.1f}x faster than PQ-ABS!")
+    print(f"  -> {26.8/total:.1f}x faster than PQ-ABS")
 elif total < 78.5:
     print(f"  -> {78.5/total:.1f}x faster than PQPP")
 elif total < 218.3:
@@ -417,12 +434,7 @@ results = {
     "verification_std": round(std_verify, 4),
     "total_ms": round(total, 4),
     "K": K, "threshold": THRESHOLD, "num_has": NUM_HAS,
-    "runs": RUNS,
-    "optimizations": "SHAKE-256 + pre-hashed tag + deferred mod",
-    "old_values": {
-        "keygen": 0.75, "sign_blind": 5.85,
-        "aggregation": 0.44, "verification": 0.64, "total": 7.68
-    }
+    "runs": RUNS
 }
 with open("computation_cost_results_v3.json", "w") as f:
     json.dump(results, f, indent=2)
