@@ -55,14 +55,41 @@ class IoMTContract extends Contract {
             });
         }
 
-        // Step 2: Check per-record linkability (replay prevention)
-        // Each L_i must be unique — if seen before, it's a replay
+        // Step 2: Timestamp freshness check
+        const TX_WINDOW = 300;
+        const blockTime = parseInt(ctx.stub.getTxTimestamp().seconds.toString());
+        const txTime = parseFloat(tx.timestamp);
+        if (Math.abs(blockTime - txTime) > TX_WINDOW) {
+            return JSON.stringify({
+                success: false,
+                error: 'Transaction timestamp expired'
+            });
+        }
+
+        // Step 3: Hash integrity verification
+        const hashInput = JSON.stringify(tx.sigma_agg) +
+                          JSON.stringify(tx.w_agg) +
+                          JSON.stringify(tx.c_agg);
+        const computedHash = crypto.createHash('sha256')
+                                   .update(hashInput)
+                                   .digest('hex');
+        if (computedHash !== tx.h) {
+            return JSON.stringify({
+                success: false,
+                error: 'Hash integrity check failed'
+            });
+        }
+
+        // Step 4: Check per-record linkability (replay prevention)
+        // Each L_i must be unique — if seen before, it is a replay
         const perRecord = tx.per_record || [];
         const seenLinks = new Set();
         for (const rec of perRecord) {
             if (rec.L_i) {
-                // Use first 64 chars of L_i hash as key
-                const linkKey = `LINK_${JSON.stringify(rec.L_i).substring(0, 64)}`;
+                const liHash = crypto.createHash('sha256')
+                                     .update(JSON.stringify(rec.L_i))
+                                     .digest('hex');
+                const linkKey = `LINK_${liHash}`;
                 const existing = await ctx.stub.getState(linkKey);
                 if (existing && existing.length > 0) {
                     return JSON.stringify({
@@ -74,7 +101,7 @@ class IoMTContract extends Contract {
             }
         }
 
-        // Step 3: Store linkability tokens to prevent future replays
+        // Step 5: Store linkability tokens to prevent future replays
         for (const linkKey of seenLinks) {
             await ctx.stub.putState(
                 linkKey,
@@ -82,8 +109,7 @@ class IoMTContract extends Contract {
             );
         }
 
-        // Step 4: Store aggregate transaction with FULL data
-        // Key = h (hash), matching the read endpoint
+        // Step 6: Store aggregate transaction with full data
         const record = {
             tx_id: txId,
             h: tx.h,
