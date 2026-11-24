@@ -2,13 +2,16 @@ import numpy as np
 import hashlib
 import json
 import os
+from itertools import combinations
 
 print("=" * 60)
 print("Phase b: Healthcare Authority Key Generation")
-print("  (Updated: Lagrange + combined T + pairwise masks)")
+print("  (Shamir sharing + Lagrange + combined T + pairwise masks)")
 print("=" * 60)
 
+# ─────────────────────────────────────────
 # Load system parameters
+# ─────────────────────────────────────────
 with open("system_init.json", "r") as f:
     init_data = json.load(f)
 
@@ -37,14 +40,30 @@ print(f"Threshold t       : {t}")
 print(f"Scheme            : {t} out of {n_ha}")
 
 # ─────────────────────────────────────────
-# Generate key pair for each HA
-# Secret key s_j = Gaussian vector of size m
-# Public key t_j = A . s_j mod q
+# Master secret and Shamir polynomial shares
+# f(x) = s_master + a_1*x + ... + a_{t-1}*x^{t-1}
+# Each coefficient is a vector of size m
+# Share s_j = f(j) for j = 1, ..., n_ha
+# Any t shares reconstruct s_master = f(0)
 # ─────────────────────────────────────────
+s_master = gaussian_sample(m)
+
+poly_coeffs = [s_master]
+for d in range(1, t):
+    poly_coeffs.append(gaussian_sample(m))
+
+def eval_shamir(coeffs, x, q):
+    result = np.zeros(len(coeffs[0]), dtype=np.int64)
+    xpow = 1
+    for coeff in coeffs:
+        result = (result + coeff * xpow) % q
+        xpow = (xpow * x) % q
+    return result
+
 ha_keys = {}
 
 for i in range(1, n_ha + 1):
-    si = gaussian_sample(m)
+    si = eval_shamir(poly_coeffs, i, q)
     ti = A.dot(si) % q
 
     ha_keys[f"HA{i}"] = {
@@ -53,20 +72,18 @@ for i in range(1, n_ha + 1):
     }
 
     print(f"\nHA{i}:")
-    print(f"  Secret key size : {len(si)} elements")
-    print(f"  Public key size : {len(ti)} elements")
-    print(f"  Public key sample: {ti[:5]}...")
+    print(f"  Share size  : {len(si)} elements")
+    print(f"  PK size     : {len(ti)} elements")
+    print(f"  PK sample   : {ti[:5]}...")
 
 # ─────────────────────────────────────────
 # Lagrange coefficients
-# For threshold set S = {1, 2, ..., t}, compute:
-#   lambda_j = product_{l in S, l != j} (l / (l - j)) mod q
-# These weight each HA's share so t shares reconstruct
+# For signing set S, lambda_j = prod_{l in S, l!=j} l/(l-j) mod q
+# Any t out of n_ha HAs can reconstruct; coefficients depend on S
 # ─────────────────────────────────────────
 print(f"\n--- Lagrange Coefficients ---")
 
 def mod_inverse(a, mod):
-    """Extended GCD to find modular inverse"""
     a = a % mod
     g, x, _ = extended_gcd(a, mod)
     if g != 1:
@@ -79,48 +96,67 @@ def extended_gcd(a, b):
     g, x, y = extended_gcd(b % a, a)
     return g, y - (b // a) * x, x
 
-# Default signing set S = {1, 2, ..., t} (first t HAs)
-S = list(range(1, t + 1))
-lagrange = {}
+def compute_lagrange(S, q):
+    lag = {}
+    for j in S:
+        lam = 1
+        for l in S:
+            if l != j:
+                num = l % q
+                den = (l - j) % q
+                lam = (lam * num % q) * mod_inverse(den, q) % q
+        lag[j] = int(lam)
+    return lag
 
-for j in S:
-    lam = 1
-    for l in S:
-        if l != j:
-            num = l % q
-            den = (l - j) % q
-            lam = (lam * num % q) * mod_inverse(den, q) % q
-    lagrange[j] = int(lam)
-    print(f"  lambda_{j} = {lam}")
+# Default signing set S = {1, 2} (first t HAs)
+S_default = list(range(1, t + 1))
+lagrange_default = compute_lagrange(S_default, q)
 
-# Store Lagrange coefficients in ha_keys
-for j in S:
-    ha_keys[f"HA{j}"]["lagrange"] = lagrange[j]
-# HAs not in default set get lagrange=0 (won't sign by default)
-for i in range(t + 1, n_ha + 1):
-    ha_keys[f"HA{i}"]["lagrange"] = 0
+for j in S_default:
+    ha_keys[f"HA{j}"]["lagrange"] = lagrange_default[j]
+    print(f"  lambda_{j} (S={S_default}) = {lagrange_default[j]}")
+
+# Lagrange for all possible t-subsets
+all_lagrange = {}
+for subset in combinations(range(1, n_ha + 1), t):
+    S_sub = list(subset)
+    all_lagrange[str(S_sub)] = compute_lagrange(S_sub, q)
+
+# Every HA can participate — store coefficients for alternate subsets
+for i in range(1, n_ha + 1):
+    if "lagrange" not in ha_keys[f"HA{i}"]:
+        # Find a subset containing this HA
+        for key, lags in all_lagrange.items():
+            if i in lags:
+                ha_keys[f"HA{i}"]["lagrange"] = lags[i]
+                print(f"  lambda_{i} (S={key}) = {lags[i]}")
+                break
 
 # ─────────────────────────────────────────
 # Combined public key T
 # T = sum( lambda_j * t_j ) mod q   for j in S
-# This is the aggregated public key used for verification
+# By Shamir reconstruction: T = A * s_master
 # ─────────────────────────────────────────
 print(f"\n--- Combined Public Key T ---")
 
 T = np.zeros(n, dtype=np.int64)
-for j in S:
+for j in S_default:
     tj = np.array(ha_keys[f"HA{j}"]["public_key"], dtype=np.int64)
-    lam_j = lagrange[j]
+    lam_j = lagrange_default[j]
     T = (T + lam_j * tj) % q
 
-print(f"  T size          : {len(T)} elements")
-print(f"  T sample        : {T[:5]}...")
+print(f"  T size      : {len(T)} elements")
+print(f"  T sample    : {T[:5]}...")
+
+# Verify Shamir reconstruction: T should equal A * s_master = A * f(0)
+T_direct = A.dot(s_master) % q
+shamir_ok = np.array_equal(T % q, T_direct % q)
+print(f"  Shamir check: {'OK' if shamir_ok else 'MISMATCH'}")
 
 # ─────────────────────────────────────────
 # Pairwise mask seeds
 # Each pair (j, j') shares a seed for PRF masks
-# m_j = sum_{j'>j} PRF(seed_{j,j'}, sid) - sum_{j'<j} PRF(seed_{j',j}, sid)
-# Masks cancel out when partial sigs are summed
+# Masks cancel when partial sigs from t HAs are summed
 # ─────────────────────────────────────────
 print(f"\n--- Pairwise Mask Seeds ---")
 
@@ -132,13 +168,15 @@ for j in range(1, n_ha + 1):
         print(f"  seed(HA{j}, HA{jp}) = {seed[:16]}...")
 
 # ─────────────────────────────────────────
-# Save everything
+# Save
 # ─────────────────────────────────────────
 output = {
     "n_ha": n_ha,
     "threshold": t,
-    "signing_set": S,
-    "lagrange_coefficients": {str(k): v for k, v in lagrange.items()},
+    "signing_set": S_default,
+    "lagrange_coefficients": {str(k): v for k, v in lagrange_default.items()},
+    "all_lagrange": {k: {str(kk): vv for kk, vv in v.items()}
+                     for k, v in all_lagrange.items()},
     "combined_public_key_T": T.tolist(),
     "pairwise_seeds": pairwise_seeds,
     "ha_keys": {}
@@ -151,6 +189,6 @@ with open("ha_keys.json", "w") as f:
     json.dump(output, f)
 
 print(f"\nHA keys saved: ha_keys.json")
-print(f"  Includes: Lagrange coefficients, combined T, pairwise seeds")
-print(f"  In real deployment each HA only has its own secret key + shared seeds")
+print(f"  Shamir shares, Lagrange coefficients, combined T, pairwise seeds")
+print(f"  Any {t} out of {n_ha} HAs can reconstruct and sign")
 print(f"{'=' * 60}")
