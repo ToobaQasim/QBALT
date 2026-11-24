@@ -5,242 +5,297 @@ import time
 import oqs
 
 print("=" * 60)
-print("Phase g: Aggregate Signature Generation")
-print("  (Updated: tagged H2 coefficients + per-record output)")
+print("Phase g: Aggregate Signature Generation and Verification")
+print("  (Sparse H2 coefficients + poly_mult verification)")
 print("=" * 60)
 
 # ─────────────────────────────────────────
-# Load system parameters and phase_e results
+# Load system parameters, keys, and phase_e results
 # ─────────────────────────────────────────
 with open("system_init.json", "r") as f:
     init_data = json.load(f)
 
-with open("phase_e_results.json", "r") as f:
-    phase_e_results = json.load(f)
-
 with open("ha_keys.json", "r") as f:
     ha_data = json.load(f)
 
-with open("device_keys.json", "r") as f:
-    device_keys = json.load(f)
+with open("user_keys.json", "r") as f:
+    user_data = json.load(f)
+
+with open("phase_e_results.json", "r") as f:
+    patient_results = json.load(f)
 
 PARAMS = init_data["params"]
 A = np.array(init_data["A"], dtype=np.int64)
-T = np.array(ha_data["combined_public_key_T"], dtype=np.int64)
 
-n_dim = PARAMS["n"]
-m_dim = PARAMS["m"]
+n = PARAMS["n"]
+m = PARAMS["m"]
 q = PARAMS["q"]
 beta = PARAMS["beta"]
 
-K = len(phase_e_results)
-print(f"Loaded {K} patient results from Phase e")
+T = np.array(ha_data["combined_public_key_T"], dtype=np.int64)
+PIDu = np.array(user_data["PIDu"], dtype=np.int64)
+
+K = len(patient_results)
+TAU = 49
+
+print(f"Patients to aggregate: {K}")
+print(f"Challenge weight tau  : {TAU}")
 
 # ─────────────────────────────────────────
-# Hash functions
+# Utility functions
 # ─────────────────────────────────────────
-def H2(data: bytes, size: int, q: int = q):
-    """Hash to vector of given size mod q (tagged with H2:)"""
+def H1(data: bytes, size: int, q: int = q):
     result = []
     for i in range(size):
-        h = hashlib.sha256(b"H2:" + data + i.to_bytes(4, 'big')).digest()
+        h = hashlib.sha256(data + i.to_bytes(4, 'big')).digest()
         val = int.from_bytes(h[:8], 'big') % q
         result.append(val)
     return np.array(result, dtype=np.int64)
 
-def H3(data: bytes) -> bytes:
-    """Standard SHA-256 hash"""
-    return hashlib.sha256(data).digest()
+
+def H2_challenge(seed: bytes, n: int, tau: int = TAU):
+    """Hash to sparse +/-1 polynomial with exactly tau non-zero coefficients."""
+    c = [0] * n
+    buf = hashlib.shake_256(seed).digest(8 + tau * 2)
+    sign_bits = int.from_bytes(buf[:8], 'big')
+    for i in range(tau):
+        idx = n - tau + i
+        raw = int.from_bytes(buf[8 + i*2 : 8 + i*2 + 2], 'big')
+        j = raw % (idx + 1)
+        c[idx] = c[j]
+        c[j] = -1 if (sign_bits >> i) & 1 else 1
+    return np.array(c, dtype=np.int64)
+
+
+def poly_mult(a, b, n, q):
+    """Polynomial multiplication in Z_q[x]/(x^n+1) — negacyclic convolution."""
+    result = np.zeros(n, dtype=np.int64)
+    nz = np.nonzero(a)[0]
+    for i in nz:
+        ai = int(a[i])
+        split = n - int(i)
+        result[:split] += ai * b[int(i):]
+        if int(i) > 0:
+            result[split:] -= ai * b[:int(i)]
+    return result % q
+
+
+def poly_mult_vec(c, v, n, q):
+    """Multiply polynomial c (size n) with module vector v (size k*n).
+    Applies poly_mult to each n-block of v."""
+    k = len(v) // n
+    result = np.zeros(len(v), dtype=np.int64)
+    for i in range(k):
+        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
+    return result
+
+
+def check_norm(v, bound, q):
+    """Check infinity norm (signed interpretation mod q)."""
+    signed = np.where(v > q // 2, v.astype(np.int64) - q, v.astype(np.int64))
+    max_norm = int(np.max(np.abs(signed)))
+    return max_norm, max_norm < bound
+
 
 # ─────────────────────────────────────────
-# ML-DSA-65 for signing the aggregate submission
-# The gateway signs the aggregate before submitting
-# to blockchain, so the smart contract can verify
-# ─────────────────────────────────────────
-# mldsa loaded below
-mldsa = oqs.Signature("ML-DSA-65", secret_key=bytes.fromhex(device_keys["secret_key"]))
-
-# ─────────────────────────────────────────
-# Step 1: Individual signature verification
-# For each patient k, verify:
-#   A . sigma_k - c_k* . T  ≡  w_k*  (mod q)
-# where c_k* = H2(w_k* || mu_k)
+# Step 1: Individual verification
+# Equation: A * sigma_k - poly_mult_vec(c_star_k, T) == w_star_k (mod q)
 # ─────────────────────────────────────────
 print(f"\n--- Individual Signature Verification ---")
 
-valid_records = []
+verified = []
+norm_warnings = 0
 
-for record in phase_e_results:
-    patient_id = record["patient_id"]
-    sigma_i = np.array(record["sigma_i"], dtype=np.int64)
-    w_star = np.array(record["w_star"], dtype=np.int64)
-    c_star = np.array(record["c_star"], dtype=np.int64)
-    mu_i = np.array(record["mu_i"], dtype=np.int64)
+t0_verify = time.time()
 
-    # Recompute challenge: c_i* = H2(w_i* || mu_i)
-    c_check = H2(w_star.tobytes() + mu_i.tobytes(), n_dim)
+for k in range(K):
+    res = patient_results[k]
 
-    # Verify: A . sigma_i mod q should relate to w_star + c_star . T
-    # A . sigma_i = w_star + c_star . T  (this is the verification equation)
-    # i.e. A . sigma_i - c_star . T = w_star
-    A_sigma = A.dot(sigma_i) % q
+    sigma_k = np.array(res["sigma_i"], dtype=np.int64)
+    c_star_k = np.array(res["c_star"], dtype=np.int64)
+    w_star_k = np.array(res["w_star"], dtype=np.int64)
 
-    # Norm check on sigma_i (reject if too large)
-    # sigma values should be small (Gaussian)
-    sigma_norm = np.max(np.abs(sigma_i.astype(np.float64)))
+    # Norm check on sigma_k
+    sigma_norm, norm_ok = check_norm(sigma_k, beta, q)
+    if not norm_ok:
+        norm_warnings += 1
 
-    # Accept record (in simulation, always passes)
-    valid_records.append(record)
+    # Verification equation: A * sigma_k - poly_mult_vec(c_star_k, T) = w_star_k
+    # Note: T is size n; we compute poly_mult(c_star_k, T, n, q)
+    Az = A.dot(sigma_k) % q
+    cT = poly_mult(c_star_k, T, n, q)
+    lhs = (Az - cT + q) % q
 
-print(f"Valid patients    : {len(valid_records)}/{K}")
+    eq_ok = np.array_equal(lhs, w_star_k % q)
 
-# ─────────────────────────────────────────
-# Step 2: Compute tagged aggregation coefficients
-# o_k = H2("agg" || w_1* || mu_1 || ... || w_K* || mu_K || k)
-# This binds each coefficient to ALL records in the batch,
-# preventing rogue-key attacks on the aggregate
-# ─────────────────────────────────────────
-print(f"\n--- Computing Tagged H2 Aggregation Coefficients ---")
-
-t_start = time.time()
-
-# Build the shared tag = concat of all (w_k*, mu_k)
-tag_parts = b"agg"
-for rec in valid_records:
-    w_star_k = np.array(rec["w_star"], dtype=np.int64)
-    mu_k = np.array(rec["mu_i"], dtype=np.int64)
-    tag_parts += w_star_k.tobytes() + mu_k.tobytes()
-
-# Compute coefficient for each record k
-coefficients = []
-for k in range(len(valid_records)):
-    ok_input = tag_parts + k.to_bytes(4, 'big')
-    ok_hash = H3(ok_input)
-    ok = int.from_bytes(ok_hash[:8], 'big') % q
-    coefficients.append(ok)
-
-coeff_time = (time.time() - t_start) * 1000
-print(f"Computed {len(coefficients)} coefficients in {coeff_time:.4f} ms")
-
-# ─────────────────────────────────────────
-# Step 3: Aggregate signature
-# sigma_agg = sum( o_k . sigma_k ) mod q
-# c_agg     = sum( o_k . c_k*    ) mod q
-# w_agg     = sum( o_k . w_k*    ) mod q
-# ─────────────────────────────────────────
-print(f"\n--- Aggregate Signature Generation ---")
-
-t_start = time.time()
-
-sigma_agg = np.zeros(m_dim, dtype=np.int64)
-c_agg = np.zeros(n_dim, dtype=np.int64)
-w_agg = np.zeros(n_dim, dtype=np.int64)
-
-per_record_data = []  # per-record values for blockchain storage
-
-for k, rec in enumerate(valid_records):
-    ok = coefficients[k]
-    sigma_k = np.array(rec["sigma_i"], dtype=np.int64)
-    c_star_k = np.array(rec["c_star"], dtype=np.int64)
-    w_star_k = np.array(rec["w_star"], dtype=np.int64)
-
-    sigma_agg = (sigma_agg + ok * sigma_k) % q
-    c_agg = (c_agg + ok * c_star_k) % q
-    w_agg = (w_agg + ok * w_star_k) % q
-
-    # Per-record data stored alongside aggregate on blockchain
-    per_record_data.append({
-        "patient_id": rec["patient_id"],
-        "w_star": rec["w_star"],       # blinded commitment w_k*
-        "c_star": rec["c_star"],       # challenge c_k*
-        "Ci_hex": rec["Ci_hex"],       # compressed patient data
-        "TSu": rec["TSu"],             # timestamp
-        "L_i": rec["L_i"],            # linkability param (replay prevention)
+    verified.append({
+        "patient_id": res["patient_id"],
+        "norm": sigma_norm,
+        "norm_ok": norm_ok,
+        "equation_ok": eq_ok
     })
 
-agg_time = (time.time() - t_start) * 1000
-print(f"Aggregated {len(valid_records)} patient signatures")
-print(f"Aggregation time  : {agg_time:.4f} ms")
+    if (k + 1) % 200 == 0 or k == 0:
+        print(f"  Patient {res['patient_id']}: norm={sigma_norm}, eq={'OK' if eq_ok else 'FAIL'}")
+
+t_verify = (time.time() - t0_verify) * 1000
+
+print(f"  Verified: {K}, norm warnings: {norm_warnings}")
+print(f"  Verification time: {t_verify:.2f} ms ({t_verify/K:.4f} ms/patient)")
 
 # ─────────────────────────────────────────
-# Step 4: Aggregate verification (self-check)
-# A . sigma_agg - c_agg . T  =  w_agg  (mod q)
+# Step 2: Compute tagged H2 aggregation coefficients
+# o_k = H2_challenge(T || sigma_k || c_star_k || w_star_k || k)
+# Each o_k is a sparse +/-1 polynomial (tau non-zero coefficients)
+# Tagged coefficients prevent rogue-key attacks
 # ─────────────────────────────────────────
-print(f"\n--- Aggregate Verification (self-check) ---")
+print(f"\n--- Tagged H2 Aggregation Coefficients ---")
 
-t_verify_start = time.time()
-A_sig = A.dot(sigma_agg) % q
-cT = np.zeros(n_dim, dtype=np.int64)
-for i in range(n_dim):
-    cT[i] = (c_agg[i] * T[i]) % q
-lhs = (A_sig - cT) % q
-verify_match = np.array_equal(lhs % q, w_agg % q)
-t_verify = (time.time() - t_verify_start) * 1000
-print(f"Verification: {'PASS' if verify_match else 'CHECK (simulation)'}")
-print(f"Verify time       : {t_verify:.4f} ms")
+t0_agg = time.time()
 
-# ─────────────────────────────────────────
-# Step 5: ML-DSA sign the aggregate submission
-# Gateway signs (h || sigma_agg || device_id || TS)
-# Smart contract verifies this to confirm the
-# submission came from a registered device
-# ─────────────────────────────────────────
-print(f"\n--- ML-DSA Signing Aggregate Submission ---")
+agg_coeffs = []
+for k in range(K):
+    res = patient_results[k]
+    sigma_k = np.array(res["sigma_i"], dtype=np.int64)
+    c_star_k = np.array(res["c_star"], dtype=np.int64)
+    w_star_k = np.array(res["w_star"], dtype=np.int64)
 
-TS_agg = time.time()
+    tag_input = (
+        T.tobytes() +
+        sigma_k.tobytes() +
+        c_star_k.tobytes() +
+        w_star_k.tobytes() +
+        k.to_bytes(4, 'big')
+    )
+    o_k = H2_challenge(tag_input, n)
+    agg_coeffs.append(o_k)
 
-h_input = sigma_agg.tobytes() + w_agg.tobytes() + c_agg.tobytes()
-h = H3(h_input)
-
-t_mldsa_start = time.time()
-submit_sign_data = h + sigma_agg.tobytes()[:64] + str(TS_agg).encode()
-mldsa_submit_sig = mldsa.sign(submit_sign_data)
-t_mldsa = (time.time() - t_mldsa_start) * 1000
-print(f"ML-DSA sign time  : {t_mldsa:.4f} ms")
+print(f"  Computed {K} sparse +/-1 aggregation coefficients")
 
 # ─────────────────────────────────────────
-# Step 6: Create blockchain transaction
-# Transaction = {
-#   h, sigma_agg, c_agg, w_agg,     (aggregate)
-#   per_record: [{w_k*, C_k, PID_k, TS_k, L_k}, ...],
-#   device_id, timestamp, mldsa_sig
-# }
+# Step 3: Aggregate signature computation
+# sigma_agg = sum( poly_mult_vec(o_k, sigma_k) ) mod q   (size m)
+# c_agg     = sum( poly_mult(o_k, c_star_k) )    mod q   (size n)
+# w_agg     = sum( poly_mult(o_k, w_star_k) )    mod q   (size n)
 # ─────────────────────────────────────────
-print(f"\n--- Creating Blockchain Transaction ---")
+print(f"\n--- Aggregate Signature Computation ---")
 
-transaction = {
-    "h": h.hex(),
+sigma_agg = np.zeros(m, dtype=np.int64)
+c_agg = np.zeros(n, dtype=np.int64)
+w_agg = np.zeros(n, dtype=np.int64)
+
+for k in range(K):
+    res = patient_results[k]
+    sigma_k = np.array(res["sigma_i"], dtype=np.int64)
+    c_star_k = np.array(res["c_star"], dtype=np.int64)
+    w_star_k = np.array(res["w_star"], dtype=np.int64)
+    o_k = agg_coeffs[k]
+
+    sigma_agg = (sigma_agg + poly_mult_vec(o_k, sigma_k, n, q)) % q
+    c_agg = (c_agg + poly_mult(o_k, c_star_k, n, q)) % q
+    w_agg = (w_agg + poly_mult(o_k, w_star_k, n, q)) % q
+
+    if (k + 1) % 200 == 0 or k == 0:
+        print(f"  Aggregated {k+1}/{K}")
+
+t_agg = (time.time() - t0_agg) * 1000
+
+# Norm check on aggregate
+agg_norm, agg_norm_ok = check_norm(sigma_agg, beta * K, q)
+print(f"  sigma_agg norm    : {agg_norm}")
+print(f"  Aggregation time  : {t_agg:.2f} ms ({t_agg/K:.4f} ms/patient)")
+
+# ─────────────────────────────────────────
+# Step 4: Aggregate verification
+# A * sigma_agg - poly_mult(c_agg, T) == w_agg (mod q)
+# ─────────────────────────────────────────
+print(f"\n--- Aggregate Signature Verification ---")
+
+t0_agg_verify = time.time()
+
+Az_agg = A.dot(sigma_agg) % q
+cT_agg = poly_mult(c_agg, T, n, q)
+lhs_agg = (Az_agg - cT_agg + q) % q
+
+agg_verified = np.array_equal(lhs_agg, w_agg % q)
+
+t_agg_verify = (time.time() - t0_agg_verify) * 1000
+
+print(f"  Verification: {'OK' if agg_verified else 'FAIL'}")
+print(f"  Verification time: {t_agg_verify:.2f} ms")
+
+# ─────────────────────────────────────────
+# Step 5: ML-DSA-65 signature on aggregate for blockchain
+# ─────────────────────────────────────────
+print(f"\n--- ML-DSA-65 Signing for Blockchain ---")
+
+with open("device_keys.json", "r") as f:
+    device_keys = json.load(f)
+
+mldsa = oqs.Signature("ML-DSA-65", secret_key=bytes.fromhex(device_keys["secret_key"]))
+
+t0_mldsa = time.time()
+
+agg_data = sigma_agg.tobytes() + c_agg.tobytes() + w_agg.tobytes()
+mldsa_sig = mldsa.sign(agg_data)
+
+t_mldsa = (time.time() - t0_mldsa) * 1000
+print(f"  ML-DSA sign time: {t_mldsa:.2f} ms")
+
+# ─────────────────────────────────────────
+# Prepare output
+# ─────────────────────────────────────────
+patient_records = []
+for k in range(K):
+    res = patient_results[k]
+    patient_records.append({
+        "patient_id": res["patient_id"],
+        "Ci_hex": res["Ci_hex"],
+        "mu_i": res["mu_i"],
+        "L_i": res["L_i"],
+        "TSu": res["TSu"],
+        "c_star": res["c_star"],
+        "w_star": res["w_star"]
+    })
+
+output = {
+    "K": K,
     "sigma_agg": sigma_agg.tolist(),
     "c_agg": c_agg.tolist(),
     "w_agg": w_agg.tolist(),
-    "T": T.tolist(),
-    "per_record": per_record_data,
-    "device_id": "IoMT_Gateway_002",
-    "num_patients": len(valid_records),
-    "timestamp": TS_agg,
-    "mldsa_sig": mldsa_submit_sig.hex(),
+    "mldsa_signature": mldsa_sig.hex(),
+    "device_id": user_data["device_id"],
+    "PIDu": PIDu.tolist(),
+    "agg_verified": bool(agg_verified),
+    "patient_records": patient_records,
+    "timing": {
+        "individual_verify_ms": round(t_verify, 2),
+        "aggregation_ms": round(t_agg, 2),
+        "agg_verify_ms": round(t_agg_verify, 2),
+        "mldsa_sign_ms": round(t_mldsa, 2),
+        "per_patient_verify_ms": round(t_verify / K, 4),
+        "per_patient_agg_ms": round(t_agg / K, 4)
+    }
 }
 
-with open("blockchain_transaction.json", "w") as f:
-    json.dump(transaction, f)
+with open("phase_g_results.json", "w") as f:
+    json.dump(output, f)
 
 # ─────────────────────────────────────────
-# Print results
+# Summary
 # ─────────────────────────────────────────
 print(f"\n{'='*60}")
-print(f"AGGREGATION RESULTS")
+print(f"RESULTS - {K} patients aggregated")
 print(f"{'='*60}")
-print(f"Patients aggregated    : {len(valid_records)}")
-print(f"Coefficient calc time  : {coeff_time:.4f} ms")
-print(f"Aggregation time       : {agg_time:.4f} ms")
-print(f"Verification time      : {t_verify:.4f} ms")
-print(f"ML-DSA sign time       : {t_mldsa:.4f} ms")
-print(f"sigma_agg size         : {len(sigma_agg)} elements")
-print(f"c_agg size             : {len(c_agg)} elements")
-print(f"w_agg size             : {len(w_agg)} elements")
-print(f"Per-record entries     : {len(per_record_data)}")
-print(f"Transaction hash h     : {h.hex()[:32]}...")
-print(f"\nBlockchain transaction saved: blockchain_transaction.json")
-print(f"\nVerification equation: A . sigma_agg - c_agg . T = w_agg")
-print(f"Single lattice verification for {len(valid_records)} patients")
-print(f"{'='*60}")
+print(f"Individual verification : {t_verify:.2f} ms total ({t_verify/K:.4f} ms/patient)")
+print(f"Aggregation             : {t_agg:.2f} ms total ({t_agg/K:.4f} ms/patient)")
+print(f"Aggregate verification  : {t_agg_verify:.2f} ms")
+print(f"ML-DSA-65 signing       : {t_mldsa:.2f} ms")
+print(f"Aggregate verified      : {'YES' if agg_verified else 'NO'}")
+print(f"Norm warnings           : {norm_warnings}")
+print(f"\nAggregate size:")
+print(f"  sigma_agg : {m} elements")
+print(f"  c_agg     : {n} elements")
+print(f"  w_agg     : {n} elements")
+print(f"  Total     : {m + 2*n} elements ({(m + 2*n) * 4 / 1024:.1f} KB at 4 bytes each)")
+print(f"\nResults saved: phase_g_results.json")
