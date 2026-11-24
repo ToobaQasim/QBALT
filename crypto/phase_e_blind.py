@@ -9,7 +9,7 @@ import os
 
 print("=" * 60)
 print("Phase e: Data Collection and Blind Request Generation")
-print("  (Commit-reveal + sparse challenge + ML-DSA on c_i)")
+print("  (Commit-reveal + scalar blinding + ML-DSA on c_i)")
 print("=" * 60)
 
 # ─────────────────────────────────────────
@@ -43,16 +43,8 @@ HA_IDS = ["HA1", "HA2", "HA3"]
 THRESHOLD = ha_data["threshold"]
 NUM_PATIENTS = 1000
 
-# Sparse challenge weight (matching ML-DSA-65)
-TAU = 49
-
-# Blinding polynomial parameters
-BLIND_SIGMA = 50     # std dev for b_i sampling
-BLIND_BOUND = 256    # rejection bound on ||b_i||_inf
-
 print(f"Device ID     : {device_id}")
 print(f"Threshold     : {THRESHOLD} out of {len(HA_IDS)}")
-print(f"Challenge tau : {TAU}")
 
 # ─────────────────────────────────────────
 # Hash and utility functions
@@ -66,19 +58,14 @@ def H1(data: bytes, size: int, q: int = q):
     return np.array(result, dtype=np.int64)
 
 
-def H2_challenge(seed: bytes, n: int, tau: int = TAU):
-    """Hash to sparse +/-1 polynomial with exactly tau non-zero coefficients.
-    Uses SHAKE-256 with Fisher-Yates placement (SampleInBall)."""
-    c = [0] * n
-    buf = hashlib.shake_256(seed).digest(8 + tau * 2)
-    sign_bits = int.from_bytes(buf[:8], 'big')
-    for i in range(tau):
-        idx = n - tau + i
-        raw = int.from_bytes(buf[8 + i*2 : 8 + i*2 + 2], 'big')
-        j = raw % (idx + 1)
-        c[idx] = c[j]
-        c[j] = -1 if (sign_bits >> i) & 1 else 1
-    return np.array(c, dtype=np.int64)
+def H2(data: bytes, size: int, q: int = q):
+    """Hash to full vector mod q (size elements)."""
+    result = []
+    for i in range(size):
+        h = hashlib.sha256(b"H2:" + data + i.to_bytes(4, 'big')).digest()
+        val = int.from_bytes(h[:8], 'big') % q
+        result.append(val)
+    return np.array(result, dtype=np.int64)
 
 
 def H3(data: bytes) -> bytes:
@@ -92,35 +79,12 @@ def gaussian_sample(size, sigma=sigma, q=q):
     return samples
 
 
-def sample_blinding_poly(n, sigma_b=BLIND_SIGMA, bound=BLIND_BOUND, q=q):
-    """Sample blinding polynomial b with rejection on infinity norm."""
-    while True:
-        b = np.random.normal(0, sigma_b, size=n)
-        b = np.round(b).astype(np.int64)
-        if np.max(np.abs(b)) <= bound:
-            return b % q
-
-
-def poly_mult(a, b, n, q):
-    """Polynomial multiplication in Z_q[x]/(x^n+1) — negacyclic convolution."""
-    result = np.zeros(n, dtype=np.int64)
-    nz = np.nonzero(a)[0]
-    for i in nz:
-        ai = int(a[i])
-        split = n - int(i)
-        result[:split] += ai * b[int(i):]
-        if int(i) > 0:
-            result[split:] -= ai * b[:int(i)]
-    return result % q
-
-
-def poly_mult_vec(c, v, n, q):
-    """Multiply polynomial c (size n) with module vector v (size k*n).
-    Applies poly_mult to each n-block of v."""
+def elemwise_mult_vec(c, v, n, q):
+    """Element-wise multiply vector c (size n) with each n-block of v (size k*n)."""
     k = len(v) // n
     result = np.zeros(len(v), dtype=np.int64)
     for i in range(k):
-        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
+        result[i*n:(i+1)*n] = (c * v[i*n:(i+1)*n]) % q
     return result
 
 
@@ -226,12 +190,12 @@ for i in range(NUM_PATIENTS):
 
     # ─── Step 4: Generate blinding values ───
     # r_i: blinding vector (Gaussian, size m)
-    # b_i: blinding polynomial (size n, rejection sampled)
+    # b_i: scalar blinding factor mod q
     # N_i: nonce for linkability
     # L_i = H1(PID || N_i)
     t0 = time.time()
     r_i = gaussian_sample(m)
-    b_i = sample_blinding_poly(n)
+    b_i = int(np.random.randint(1, q))
     N_i = os.urandom(16)
     L_i = H1(PIDu.tobytes() + N_i, n)
     t_blind_total += (time.time() - t0) * 1000
@@ -279,15 +243,14 @@ for i in range(NUM_PATIENTS):
     for w_j in w_parts:
         w = (w + w_j) % q
 
-    # w* = w + A*r_i + poly_mult(b_i, T) mod q
+    # w* = w + A*r_i + b_i * T mod q  (scalar b_i times vector T)
     A_ri = A.dot(r_i) % q
-    bT = poly_mult(b_i, T, n, q)
-    w_star = (w + A_ri + bT) % q
+    w_star = (w + A_ri + b_i * T) % q
 
-    # c* = H2_challenge(w* || mu_i) — sparse +/-1 polynomial
-    c_star = H2_challenge(w_star.tobytes() + mu_i.tobytes(), n)
+    # c* = H2(w* || mu_i) — full vector mod q
+    c_star = H2(w_star.tobytes() + mu_i.tobytes(), n)
 
-    # c_i = c* + b_i mod q — blinded challenge (polynomial addition)
+    # c_i = c* + b_i mod q (scalar addition broadcast to vector)
     c_i = (c_star + b_i) % q
 
     t_blind_total += (time.time() - t0) * 1000
@@ -299,7 +262,7 @@ for i in range(NUM_PATIENTS):
 
     # ─── Step 9: HA Sign Round ───
     # Send c_i + ML-DSA sig to each HA
-    # HA verifies ML-DSA, computes z_j = y_j + lambda_j * poly_mult_vec(c_i, s_j) + mask
+    # HA verifies ML-DSA, computes z_j = y_j + lambda_j * elemwise(c_i, s_j) + mask
     t0 = time.time()
     z_parts = []
 
@@ -311,8 +274,8 @@ for i in range(NUM_PATIENTS):
         # Lagrange coefficient for this HA in this signing set
         lam_j = int(lagrange_S[str(ha_idx)])
 
-        # z_j = y_j + lambda_j * poly_mult_vec(c_i, s_j) mod q
-        cs = poly_mult_vec(c_i, s_j, n, q)
+        # z_j = y_j + lambda_j * elemwise_mult_vec(c_i, s_j) mod q
+        cs = elemwise_mult_vec(c_i, s_j, n, q)
         z_j = (y_j + lam_j * cs) % q
 
         # Pairwise mask on z_j (size m)
@@ -346,7 +309,7 @@ for i in range(NUM_PATIENTS):
     blinding_secrets.append({
         "patient_id": patient_id,
         "r_i": r_i.tolist(),
-        "b_i": b_i.tolist(),
+        "b_i": b_i,
         "N_i": N_i.hex()
     })
 

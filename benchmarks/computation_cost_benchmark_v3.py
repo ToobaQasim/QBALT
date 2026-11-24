@@ -50,25 +50,12 @@ print()
 
 
 # ─── Crypto primitives ───
-def poly_mult(a, b, n, q):
-    """Negacyclic polynomial multiplication in R_q = Z_q[x]/(x^n+1)"""
-    result = np.zeros(n, dtype=np.int64)
-    nz = np.nonzero(a)[0]
-    for i in nz:
-        ai = int(a[i])
-        split = n - int(i)
-        result[:split] += ai * b[int(i):]
-        if int(i) > 0:
-            result[split:] -= ai * b[:int(i)]
-    return result % q
-
-
-def poly_mult_vec(c, v, n, q):
-    """Multiply challenge polynomial c by each n-block of vector v"""
+def elemwise_mult_vec(c, v, n, q):
+    """Element-wise multiply vector c (size n) with each n-block of v (size k*n)."""
     k = len(v) // n
     result = np.zeros(len(v), dtype=np.int64)
     for i in range(k):
-        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
+        result[i*n:(i+1)*n] = (c * v[i*n:(i+1)*n]) % q
     return result
 
 
@@ -78,20 +65,16 @@ def H1(data, size, q=q):
     return np.frombuffer(h, dtype='<u8')[:size].astype(np.int64) % q
 
 
-def H2_challenge(seed, n, tau=49):
-    """SampleInBall-style sparse ±1 challenge polynomial"""
-    if isinstance(seed, np.ndarray):
-        seed = seed.tobytes()
-    c = [0] * n
-    buf = hashlib.shake_256(seed).digest(8 + tau * 2)
-    sign_bits = int.from_bytes(buf[:8], 'big')
-    for i in range(tau):
-        idx = n - tau + i
-        raw = int.from_bytes(buf[8 + i*2 : 8 + i*2 + 2], 'big')
-        j = raw % (idx + 1)
-        c[idx] = c[j]
-        c[j] = -1 if (sign_bits >> i) & 1 else 1
-    return np.array(c, dtype=np.int64)
+def H2(data, size, q=q):
+    """Hash to full vector mod q (size elements)."""
+    if isinstance(data, np.ndarray):
+        data = data.tobytes()
+    result = []
+    for i in range(size):
+        h = hashlib.sha256(b"H2:" + data + i.to_bytes(4, 'big')).digest()
+        val = int.from_bytes(h[:8], 'big') % q
+        result.append(val)
+    return np.array(result, dtype=np.int64)
 
 
 def H3(data):
@@ -118,14 +101,14 @@ def build_agg_tag(w_stars_bytes, mu_bytes_list, K):
     return h
 
 
-def compute_agg_coefficients(tag_hash, K, n, tau=49):
-    """Compute K aggregation coefficients as sparse ±1 polynomials."""
+def compute_agg_coefficients(tag_hash, K, q=q):
+    """Compute K aggregation coefficients as scalar values mod q."""
     coefficients = []
     for k in range(K):
         hk = tag_hash.copy()
         hk.update(k.to_bytes(4, 'big'))
-        seed = hk.digest()
-        ok = H2_challenge(seed, n, tau)
+        ok_hash = hk.digest()
+        ok = int.from_bytes(ok_hash[:8], 'big') % q
         coefficients.append(ok)
     return coefficients
 
@@ -209,9 +192,9 @@ for run in range(WARMUP + RUNS):
         TS = str(time.time())
         mu_i = H1(Ci + PIDu.tobytes() + TS.encode(), n)
 
-        # Gateway: blinding parameters
+        # Gateway: blinding parameters (scalar b_i)
         r_i = gaussian_sample(m)
-        b_i = gaussian_sample(n)
+        b_i = int(np.random.randint(1, q))
         N_i = os.urandom(16)
         L_i = H1(PIDu.tobytes() + N_i, n)
 
@@ -229,10 +212,10 @@ for run in range(WARMUP + RUNS):
             y_vals.append(y_j)
             w_sum = (w_sum + w_j) % q
 
-        # Gateway: compute blinded commitment and challenge
+        # Gateway: compute blinded commitment and challenge (scalar b_i)
         A_ri = A.dot(r_i) % q
-        w_star = (w_sum + A_ri + poly_mult(b_i, T, n, q)) % q
-        c_star = H2_challenge(w_star.tobytes() + mu_i.tobytes(), n)
+        w_star = (w_sum + A_ri + b_i * T) % q
+        c_star = H2(w_star.tobytes() + mu_i.tobytes(), n)
         c_i = (c_star + b_i) % q
 
         # Round 2: Partial signatures
@@ -244,8 +227,8 @@ for run in range(WARMUP + RUNS):
             # HA: ML-DSA verify
             mldsa_verifier.verify(sign_data, req_sig, mldsa_pk)
 
-            # HA: partial signature z_j = y_j + lambda_j * poly_mult_vec(c_i, s_j) + mask
-            cs = poly_mult_vec(c_i, s_j, n, q)
+            # HA: partial signature z_j = y_j + lambda_j * elemwise(c_i, s_j) + mask
+            cs = elemwise_mult_vec(c_i, s_j, n, q)
             z_j = (y_vals[jdx] + d_j * cs) % q
 
             # Pairwise mask
@@ -302,26 +285,26 @@ print(f"\n--- 3. Aggregation (K={K}, {RUNS} runs) ---")
 
 for _ in range(WARMUP):
     th = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
-    compute_agg_coefficients(th, K, n)
+    compute_agg_coefficients(th, K)
 
 agg_times = []
 for run in range(RUNS):
     start = time.time()
 
-    # Build aggregation tag and compute sparse ±1 coefficients
+    # Build aggregation tag and compute scalar coefficients
     tag_hash = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
-    coefficients = compute_agg_coefficients(tag_hash, K, n)
+    coefficients = compute_agg_coefficients(tag_hash, K)
 
-    # Weighted aggregate using polynomial multiplication
+    # Weighted aggregate using scalar multiplication
     sigma_agg = np.zeros(m, dtype=np.int64)
     c_agg = np.zeros(n, dtype=np.int64)
     w_agg = np.zeros(n, dtype=np.int64)
 
     for k in range(K):
         ok = coefficients[k]
-        sigma_agg = (sigma_agg + poly_mult_vec(ok, all_sigma_i[k], n, q)) % q
-        c_agg = (c_agg + poly_mult(ok, all_c_star[k], n, q)) % q
-        w_agg = (w_agg + poly_mult(ok, all_w_star[k], n, q)) % q
+        sigma_agg = (sigma_agg + ok * all_sigma_i[k]) % q
+        c_agg = (c_agg + ok * all_c_star[k]) % q
+        w_agg = (w_agg + ok * all_w_star[k]) % q
 
     # Hash check
     h = H3(sigma_agg.tobytes() + w_agg.tobytes() + c_agg.tobytes())
@@ -345,7 +328,7 @@ print(f"\n--- 4. Verification (K={K}, {RUNS} runs) ---")
 
 for _ in range(WARMUP):
     th = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
-    compute_agg_coefficients(th, K, n)
+    compute_agg_coefficients(th, K)
     A.dot(sigma_agg) % q
 
 verify_times = []
@@ -357,7 +340,7 @@ for run in range(RUNS):
 
     # Recompute aggregation tag and coefficients
     tag_hash_v = build_agg_tag(all_w_star_bytes, all_mu_bytes, K)
-    coefficients_v = compute_agg_coefficients(tag_hash_v, K, n)
+    coefficients_v = compute_agg_coefficients(tag_hash_v, K)
 
     # Per-record: recompute mu, c*, accumulate weighted c_agg and w_agg
     c_agg_v = np.zeros(n, dtype=np.int64)
@@ -365,14 +348,14 @@ for run in range(RUNS):
 
     for k in range(K):
         mu_k = H1(all_Ci[k] + PIDu.tobytes() + all_TS[k].encode(), n)
-        c_star_k = H2_challenge(all_w_star_bytes[k] + mu_k.tobytes(), n)
+        c_star_k = H2(all_w_star_bytes[k] + mu_k.tobytes(), n)
         ok = coefficients_v[k]
-        c_agg_v = (c_agg_v + poly_mult(ok, c_star_k, n, q)) % q
-        w_agg_v = (w_agg_v + poly_mult(ok, all_w_star[k], n, q)) % q
+        c_agg_v = (c_agg_v + ok * c_star_k) % q
+        w_agg_v = (w_agg_v + ok * all_w_star[k]) % q
 
-    # Verification equation: A . sigma_agg - poly_mult(c_agg, T) == w_agg
+    # Verification equation: A . sigma_agg - c_agg * T == w_agg (element-wise)
     A_sig = A.dot(sigma_agg) % q
-    cT = poly_mult(c_agg_v, T, n, q)
+    cT = (c_agg_v * T) % q
     lhs = (A_sig - cT) % q
 
     # Norm check: ||sigma_agg||_inf < beta

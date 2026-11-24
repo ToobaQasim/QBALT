@@ -37,25 +37,12 @@ HA_SERVER = "http://192.168.0.19:5000"
 
 
 # ─── Utility functions ───
-def poly_mult(a, b, n, q):
-    """Negacyclic polynomial multiplication in R_q = Z_q[x]/(x^n+1)"""
-    result = np.zeros(n, dtype=np.int64)
-    nz = np.nonzero(a)[0]
-    for i in nz:
-        ai = int(a[i])
-        split = n - int(i)
-        result[:split] += ai * b[int(i):]
-        if int(i) > 0:
-            result[split:] -= ai * b[:int(i)]
-    return result % q
-
-
-def poly_mult_vec(c, v, n, q):
-    """Multiply challenge polynomial c by each n-block of vector v"""
+def elemwise_mult_vec(c, v, n, q):
+    """Element-wise multiply vector c (size n) with each n-block of v (size k*n)."""
     k = len(v) // n
     result = np.zeros(len(v), dtype=np.int64)
     for i in range(k):
-        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
+        result[i*n:(i+1)*n] = (c * v[i*n:(i+1)*n]) % q
     return result
 
 
@@ -64,20 +51,16 @@ def H1(data, size, q=q):
     return np.frombuffer(h, dtype='<u8')[:size].astype(np.int64) % q
 
 
-def H2_challenge(seed, n, tau=49):
-    """SampleInBall-style sparse ±1 challenge polynomial"""
-    if isinstance(seed, np.ndarray):
-        seed = seed.tobytes()
-    c = [0] * n
-    buf = hashlib.shake_256(seed).digest(8 + tau * 2)
-    sign_bits = int.from_bytes(buf[:8], 'big')
-    for i in range(tau):
-        idx = n - tau + i
-        raw = int.from_bytes(buf[8 + i*2 : 8 + i*2 + 2], 'big')
-        j = raw % (idx + 1)
-        c[idx] = c[j]
-        c[j] = -1 if (sign_bits >> i) & 1 else 1
-    return np.array(c, dtype=np.int64)
+def H2(data, size, q=q):
+    """Hash to full vector mod q (size elements)."""
+    if isinstance(data, np.ndarray):
+        data = data.tobytes()
+    result = []
+    for i in range(size):
+        h = hashlib.sha256(b"H2:" + data + i.to_bytes(4, 'big')).digest()
+        val = int.from_bytes(h[:8], 'big') % q
+        result.append(val)
+    return np.array(result, dtype=np.int64)
 
 
 def gaussian_sample(size, sigma=sigma, q=q):
@@ -111,7 +94,7 @@ configs = [
 print("=" * 70)
 print("QBALT Threshold Benchmark")
 print(f"Patients: {NUM_PATIENTS}, Runs: {RUNS}")
-print("Two-round commit-reveal, poly_mult, sparse H2_challenge")
+print("Two-round commit-reveal, scalar blinding, full-vector H2")
 print("=" * 70)
 
 results = []
@@ -142,9 +125,9 @@ for config in configs:
 
             mu_i = H1(Ci + PIDu.tobytes() + current_TS.encode(), n)
 
-            # Blinding parameters
+            # Blinding parameters (scalar b_i)
             r_i = gaussian_sample(m)
-            b_i = gaussian_sample(n)
+            b_i = int(np.random.randint(1, q))
             N_i = hashlib.sha256(str(time.time()).encode()).digest()[:16]
             L_i = H1(PIDu.tobytes() + N_i, n)
 
@@ -194,9 +177,9 @@ for config in configs:
                 w = (w + wp) % q
 
             A_ri = A.dot(r_i) % q
-            w_star = (w + A_ri + poly_mult(b_i, T, n, q)) % q
+            w_star = (w + A_ri + b_i * T) % q
 
-            c_star = H2_challenge(w_star.tobytes() + mu_i.tobytes(), n)
+            c_star = H2(w_star.tobytes() + mu_i.tobytes(), n)
             c_i = (c_star + b_i) % q
 
             # ═══ Round 2: Sign ═══

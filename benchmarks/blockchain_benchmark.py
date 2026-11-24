@@ -143,8 +143,10 @@ def run_pipeline(num_patients, run_num):
         sign_data = mu_i.tobytes() + PIDu.tobytes() + str(current_TS).encode() + L_i.tobytes()
         mldsa_sig = mldsa.sign(sign_data)
 
-        # Send to HAs
-        partial_results = []
+        # ═══ Round 1: Commit ═══
+        # Gateway sends request metadata to each HA (no r_i, b_i)
+        commit_results = []
+        session_ids = []
         for ha_id in HA_IDS:
             payload = {
                 "ha_id": ha_id,
@@ -155,39 +157,62 @@ def run_pipeline(num_patients, run_num):
                 "L_i": L_i.tolist(),
                 "mldsa_sig": mldsa_sig.hex(),
                 "mldsa_pk": mldsa_pk.hex(),
-                "r_i": r_i.tolist(),
-                "b_i": b_i,
+            }
+            try:
+                response = requests.post(
+                    f"{HA_SERVER}/ha/commit", json=payload, timeout=30
+                )
+                if response.status_code == 200:
+                    rdata = response.json()
+                    commit_results.append(np.array(rdata["w_j"], dtype=np.int64))
+                    session_ids.append(rdata["session_id"])
+            except:
+                pass
+
+        if len(commit_results) < THRESHOLD:
+            continue
+
+        # Combine HA commitments (pairwise masks cancel)
+        w = np.zeros(n, dtype=np.int64)
+        for w_j in commit_results[:THRESHOLD]:
+            w = (w + w_j) % q
+
+        # Blinded commitment: w_i* = w + A.r_i + b_i.T (scalar b_i)
+        A_ri = A.dot(r_i) % q
+        w_star = (w + A_ri + b_i * T) % q
+
+        # Challenge: c_i* = H2(w_i* || mu_i) — full vector mod q
+        c_star = H2(w_star.tobytes() + mu_i.tobytes(), n)
+
+        # Blinded challenge: c_i = c* + b_i (scalar broadcast)
+        c_i = (c_star + b_i) % q
+
+        # ═══ Round 2: Sign ═══
+        z_parts = []
+        for idx in range(min(THRESHOLD, len(session_ids))):
+            ha_id = HA_IDS[idx]
+            payload = {
+                "session_id": session_ids[idx],
+                "ha_id": ha_id,
+                "c_i": c_i.tolist()
             }
             try:
                 response = requests.post(
                     f"{HA_SERVER}/ha/sign", json=payload, timeout=30
                 )
                 if response.status_code == 200:
-                    result = response.json()
-                    partial_results.append({
-                        "ha_id": ha_id,
-                        "z_j": result["z_j"],
-                        "w_j": result["w_j"],
-                    })
+                    rdata = response.json()
+                    z_parts.append(np.array(rdata["z_j"], dtype=np.int64))
             except:
                 pass
 
-        if len(partial_results) < THRESHOLD:
+        if len(z_parts) < THRESHOLD:
             continue
 
-        # Combine HA responses (pairwise masks cancel)
-        w = np.zeros(n, dtype=np.int64)
+        # Combine partial signatures (pairwise masks cancel)
         z = np.zeros(m, dtype=np.int64)
-        for pr in partial_results[:THRESHOLD]:
-            w = (w + np.array(pr["w_j"], dtype=np.int64)) % q
-            z = (z + np.array(pr["z_j"], dtype=np.int64)) % q
-
-        # Blinded commitment: w_i* = w + A.r_i + b_i.T
-        A_ri = A.dot(r_i) % q
-        w_star = (w + A_ri + b_i * T) % q
-
-        # Challenge: c_i* = H2(w_i* || mu_i)
-        c_star = H2(w_star.tobytes() + mu_i.tobytes(), n)
+        for z_j in z_parts:
+            z = (z + z_j) % q
 
         # Unblind: sigma_i = z + r_i
         sigma_i = (z + r_i) % q
@@ -250,17 +275,13 @@ def run_pipeline(num_patients, run_num):
     submit_sign_data = bytes.fromhex(h[:32]) + sigma_agg.tobytes()[:64] + str(time.time()).encode()
     mldsa_submit_sig = mldsa.sign(submit_sign_data)
 
-    # Build transaction (with backward-compatible fields for current chaincode)
+    # Build transaction matching chaincode fields
     transaction = {
         "h": h,
         "sigma_agg": sigma_agg.tolist(),
         "c_agg": c_agg.tolist(),
         "w_agg": w_agg.tolist(),
-        "C_agg": c_agg.tolist(),
-        "T": T.tolist(),
         "per_record": per_record,
-        "Li_list": [r["L_i"] for r in per_record],
-        "patient_ids": [r["patient_id"] for r in per_record],
         "device_id": device_id,
         "num_patients": K,
         "timestamp": time.time(),

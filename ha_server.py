@@ -8,7 +8,7 @@ Round 1 (/ha/commit):
 
 Round 2 (/ha/sign):
   HA receives blinded challenge c_i from gateway,
-  computes z_j = y_j + lambda_j . poly_mult_vec(c_i, s_j) + mask_j
+  computes z_j = y_j + lambda_j . elemwise(c_i, s_j) + mask_j
 """
 
 from flask import Flask, request, jsonify
@@ -53,25 +53,12 @@ def gaussian_sample(size, sigma=sigma, q=q):
     return samples
 
 
-def poly_mult(a, b, n, q):
-    """Negacyclic polynomial multiplication in R_q = Z_q[x]/(x^n+1)"""
-    result = np.zeros(n, dtype=np.int64)
-    nz = np.nonzero(a)[0]
-    for i in nz:
-        ai = int(a[i])
-        split = n - int(i)
-        result[:split] += ai * b[int(i):]
-        if int(i) > 0:
-            result[split:] -= ai * b[:int(i)]
-    return result % q
-
-
-def poly_mult_vec(c, v, n, q):
-    """Multiply challenge polynomial c by each n-block of vector v"""
+def elemwise_mult_vec(c, v, n, q):
+    """Element-wise multiply vector c (size n) with each n-block of v (size k*n)."""
     k = len(v) // n
     result = np.zeros(len(v), dtype=np.int64)
     for i in range(k):
-        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
+        result[i*n:(i+1)*n] = (c * v[i*n:(i+1)*n]) % q
     return result
 
 
@@ -152,7 +139,7 @@ def ha_sign():
     y_j = sess["y_j"]
     mu_i = sess["mu_i"]
 
-    # c_i is the blinded challenge polynomial (length n, sparse +/-1 entries)
+    # c_i is the blinded challenge vector (length n, full mod q values)
     c_i = np.array(data["c_i"], dtype=np.int64)
 
     # ─── Load this HA's keys ───
@@ -161,8 +148,8 @@ def ha_sign():
     lam_j = ha_keys["lagrange"]
 
     # ─── Compute partial signature ───
-    # z_j = y_j + lambda_j * poly_mult_vec(c_i, s_j, n, q) mod q
-    cs = poly_mult_vec(c_i, s_j, n, q)
+    # z_j = y_j + lambda_j * elemwise_mult_vec(c_i, s_j) mod q
+    cs = elemwise_mult_vec(c_i, s_j, n, q)
     z_j = (y_j + lam_j * cs) % q
 
     # ─── Add pairwise masks ───

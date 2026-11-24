@@ -6,7 +6,7 @@ import oqs
 
 print("=" * 60)
 print("Phase g: Aggregate Signature Generation and Verification")
-print("  (Sparse H2 coefficients + poly_mult verification)")
+print("  (Scalar H3 coefficients + element-wise verification)")
 print("=" * 60)
 
 # ─────────────────────────────────────────
@@ -36,10 +36,8 @@ T = np.array(ha_data["combined_public_key_T"], dtype=np.int64)
 PIDu = np.array(user_data["PIDu"], dtype=np.int64)
 
 K = len(patient_results)
-TAU = 49
 
 print(f"Patients to aggregate: {K}")
-print(f"Challenge weight tau  : {TAU}")
 
 # ─────────────────────────────────────────
 # Utility functions
@@ -53,41 +51,18 @@ def H1(data: bytes, size: int, q: int = q):
     return np.array(result, dtype=np.int64)
 
 
-def H2_challenge(seed: bytes, n: int, tau: int = TAU):
-    """Hash to sparse +/-1 polynomial with exactly tau non-zero coefficients."""
-    c = [0] * n
-    buf = hashlib.shake_256(seed).digest(8 + tau * 2)
-    sign_bits = int.from_bytes(buf[:8], 'big')
-    for i in range(tau):
-        idx = n - tau + i
-        raw = int.from_bytes(buf[8 + i*2 : 8 + i*2 + 2], 'big')
-        j = raw % (idx + 1)
-        c[idx] = c[j]
-        c[j] = -1 if (sign_bits >> i) & 1 else 1
-    return np.array(c, dtype=np.int64)
+def H2(data: bytes, size: int, q: int = q):
+    """Hash to full vector mod q (size elements)."""
+    result = []
+    for i in range(size):
+        h = hashlib.sha256(b"H2:" + data + i.to_bytes(4, 'big')).digest()
+        val = int.from_bytes(h[:8], 'big') % q
+        result.append(val)
+    return np.array(result, dtype=np.int64)
 
 
-def poly_mult(a, b, n, q):
-    """Polynomial multiplication in Z_q[x]/(x^n+1) — negacyclic convolution."""
-    result = np.zeros(n, dtype=np.int64)
-    nz = np.nonzero(a)[0]
-    for i in nz:
-        ai = int(a[i])
-        split = n - int(i)
-        result[:split] += ai * b[int(i):]
-        if int(i) > 0:
-            result[split:] -= ai * b[:int(i)]
-    return result % q
-
-
-def poly_mult_vec(c, v, n, q):
-    """Multiply polynomial c (size n) with module vector v (size k*n).
-    Applies poly_mult to each n-block of v."""
-    k = len(v) // n
-    result = np.zeros(len(v), dtype=np.int64)
-    for i in range(k):
-        result[i*n:(i+1)*n] = poly_mult(c, v[i*n:(i+1)*n], n, q)
-    return result
+def H3(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
 
 
 def check_norm(v, bound, q):
@@ -99,7 +74,7 @@ def check_norm(v, bound, q):
 
 # ─────────────────────────────────────────
 # Step 1: Individual verification
-# Equation: A * sigma_k - poly_mult_vec(c_star_k, T) == w_star_k (mod q)
+# Equation: A * sigma_k - c_star_k * T == w_star_k (mod q)  (element-wise)
 # ─────────────────────────────────────────
 print(f"\n--- Individual Signature Verification ---")
 
@@ -120,10 +95,9 @@ for k in range(K):
     if not norm_ok:
         norm_warnings += 1
 
-    # Verification equation: A * sigma_k - poly_mult_vec(c_star_k, T) = w_star_k
-    # Note: T is size n; we compute poly_mult(c_star_k, T, n, q)
+    # Verification equation: A * sigma_k - c_star_k * T = w_star_k (element-wise)
     Az = A.dot(sigma_k) % q
-    cT = poly_mult(c_star_k, T, n, q)
+    cT = (c_star_k * T) % q
     lhs = (Az - cT + q) % q
 
     eq_ok = np.array_equal(lhs, w_star_k % q)
@@ -144,39 +118,34 @@ print(f"  Verified: {K}, norm warnings: {norm_warnings}")
 print(f"  Verification time: {t_verify:.2f} ms ({t_verify/K:.4f} ms/patient)")
 
 # ─────────────────────────────────────────
-# Step 2: Compute tagged H2 aggregation coefficients
-# o_k = H2_challenge(T || sigma_k || c_star_k || w_star_k || k)
-# Each o_k is a sparse +/-1 polynomial (tau non-zero coefficients)
+# Step 2: Compute tagged H3 aggregation coefficients
+# o_k = H3(T || all_w_star || all_mu || k) mod q  (scalar)
 # Tagged coefficients prevent rogue-key attacks
 # ─────────────────────────────────────────
-print(f"\n--- Tagged H2 Aggregation Coefficients ---")
+print(f"\n--- Tagged H3 Aggregation Coefficients ---")
 
 t0_agg = time.time()
 
-agg_coeffs = []
+# Build shared tag from all w_star and mu values
+tag_parts = b"agg"
 for k in range(K):
     res = patient_results[k]
-    sigma_k = np.array(res["sigma_i"], dtype=np.int64)
-    c_star_k = np.array(res["c_star"], dtype=np.int64)
-    w_star_k = np.array(res["w_star"], dtype=np.int64)
+    tag_parts += np.array(res["w_star"], dtype=np.int64).tobytes()
+    tag_parts += np.array(res["mu_i"], dtype=np.int64).tobytes()
 
-    tag_input = (
-        T.tobytes() +
-        sigma_k.tobytes() +
-        c_star_k.tobytes() +
-        w_star_k.tobytes() +
-        k.to_bytes(4, 'big')
-    )
-    o_k = H2_challenge(tag_input, n)
-    agg_coeffs.append(o_k)
+agg_coeffs = []
+for k in range(K):
+    ok_hash = H3(tag_parts + k.to_bytes(4, 'big'))
+    ok = int.from_bytes(ok_hash[:8], 'big') % q
+    agg_coeffs.append(ok)
 
-print(f"  Computed {K} sparse +/-1 aggregation coefficients")
+print(f"  Computed {K} scalar aggregation coefficients")
 
 # ─────────────────────────────────────────
 # Step 3: Aggregate signature computation
-# sigma_agg = sum( poly_mult_vec(o_k, sigma_k) ) mod q   (size m)
-# c_agg     = sum( poly_mult(o_k, c_star_k) )    mod q   (size n)
-# w_agg     = sum( poly_mult(o_k, w_star_k) )    mod q   (size n)
+# sigma_agg = sum( o_k * sigma_k ) mod q   (size m, scalar * vector)
+# c_agg     = sum( o_k * c_star_k ) mod q  (size n, scalar * vector)
+# w_agg     = sum( o_k * w_star_k ) mod q  (size n, scalar * vector)
 # ─────────────────────────────────────────
 print(f"\n--- Aggregate Signature Computation ---")
 
@@ -189,11 +158,11 @@ for k in range(K):
     sigma_k = np.array(res["sigma_i"], dtype=np.int64)
     c_star_k = np.array(res["c_star"], dtype=np.int64)
     w_star_k = np.array(res["w_star"], dtype=np.int64)
-    o_k = agg_coeffs[k]
+    ok = agg_coeffs[k]
 
-    sigma_agg = (sigma_agg + poly_mult_vec(o_k, sigma_k, n, q)) % q
-    c_agg = (c_agg + poly_mult(o_k, c_star_k, n, q)) % q
-    w_agg = (w_agg + poly_mult(o_k, w_star_k, n, q)) % q
+    sigma_agg = (sigma_agg + ok * sigma_k) % q
+    c_agg = (c_agg + ok * c_star_k) % q
+    w_agg = (w_agg + ok * w_star_k) % q
 
     if (k + 1) % 200 == 0 or k == 0:
         print(f"  Aggregated {k+1}/{K}")
@@ -207,14 +176,14 @@ print(f"  Aggregation time  : {t_agg:.2f} ms ({t_agg/K:.4f} ms/patient)")
 
 # ─────────────────────────────────────────
 # Step 4: Aggregate verification
-# A * sigma_agg - poly_mult(c_agg, T) == w_agg (mod q)
+# A * sigma_agg - c_agg * T == w_agg (mod q)  (element-wise)
 # ─────────────────────────────────────────
 print(f"\n--- Aggregate Signature Verification ---")
 
 t0_agg_verify = time.time()
 
 Az_agg = A.dot(sigma_agg) % q
-cT_agg = poly_mult(c_agg, T, n, q)
+cT_agg = (c_agg * T) % q
 lhs_agg = (Az_agg - cT_agg + q) % q
 
 agg_verified = np.array_equal(lhs_agg, w_agg % q)

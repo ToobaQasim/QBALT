@@ -10,17 +10,12 @@ with open("blockchain_transaction.json") as f:
 
 # Update timestamp to current time
 transaction["timestamp"] = time.time()
-# Backward compatibility with current chaincode
-if "per_record" in transaction:
-    transaction["Li_list"] = [r["L_i"] for r in transaction["per_record"]]
-    transaction["patient_ids"] = [r["patient_id"] for r in transaction["per_record"]]
-if "c_agg" in transaction and "C_agg" not in transaction:
-    transaction["C_agg"] = transaction["c_agg"]
+
 print(f"Submitting transaction to blockchain...")
 print(f"Device ID      : {transaction['device_id']}")
 print(f"Num patients   : {transaction['num_patients']}")
-print(f"Per-record entries: {len(transaction['per_record'])}")
-print(f"Hash           : {transaction['h'][:32]}...")
+print(f"Per-record entries: {len(transaction.get('per_record', []))}")
+print(f"Hash (h)       : {transaction['h'][:32]}...")
 print(f"Has ML-DSA sig : {'mldsa_sig' in transaction}")
 print(f"Has c_agg      : {'c_agg' in transaction}")
 print(f"Has w_agg      : {'w_agg' in transaction}")
