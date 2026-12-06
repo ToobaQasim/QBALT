@@ -1,0 +1,273 @@
+(* ================================================== *)
+(* QBALT ProVerif model v4                            *)
+(* v3 plus: gateway signs the challenge, gateway      *)
+(* signs the submission, tagged challenge hash        *)
+(* ================================================== *)
+
+free ch : channel.
+
+type skey.
+type pkey.
+type nonce.
+type tstamp.
+type sskey.
+type spkey.
+
+free ha2, ha3 : bitstring.
+free setS : bitstring.
+free tagagg, tagchal, one, two : bitstring.
+
+(* ---------- Lattice keys ---------- *)
+fun pk(skey) : pkey.
+fun share1(skey) : skey.
+fun share2(skey) : skey.
+fun share3(skey) : skey.
+
+(* ---------- ML-DSA-65 ---------- *)
+fun spk(sskey) : spkey.
+fun dsign(bitstring, sskey) : bitstring.
+reduc forall m:bitstring, k:sskey;
+  dver(dsign(m, k), m, spk(k)) = true.
+
+(* ---------- Hash functions ---------- *)
+fun H1(bitstring) : bitstring.
+fun H2(bitstring) : bitstring.
+fun H3(bitstring) : bitstring.
+
+(* ---------- Commitments ---------- *)
+fun comm(nonce) : bitstring.
+fun wsum(bitstring, bitstring) : bitstring.
+
+(* ---------- Blinding ---------- *)
+fun wst(bitstring, nonce, nonce, pkey) : bitstring.
+fun blc(bitstring, nonce) : bitstring.
+
+(* ---------- Partial and combined signatures ---------- *)
+fun ppart(nonce, bitstring, skey) : bitstring.
+fun fz2(nonce, nonce, bitstring, skey) : bitstring.
+
+reduc forall y1:nonce, y2:nonce, c:bitstring, s:skey;
+        combine(ppart(y1, c, share1(s)), ppart(y2, c, share2(s))) = fz2(y1, y2, c, s);
+      forall y1:nonce, y2:nonce, c:bitstring, s:skey;
+        combine(ppart(y1, c, share2(s)), ppart(y2, c, share1(s))) = fz2(y1, y2, c, s);
+      forall y1:nonce, y2:nonce, c:bitstring, s:skey;
+        combine(ppart(y1, c, share1(s)), ppart(y2, c, share3(s))) = fz2(y1, y2, c, s);
+      forall y1:nonce, y2:nonce, c:bitstring, s:skey;
+        combine(ppart(y1, c, share3(s)), ppart(y2, c, share1(s))) = fz2(y1, y2, c, s);
+      forall y1:nonce, y2:nonce, c:bitstring, s:skey;
+        combine(ppart(y1, c, share2(s)), ppart(y2, c, share3(s))) = fz2(y1, y2, c, s);
+      forall y1:nonce, y2:nonce, c:bitstring, s:skey;
+        combine(ppart(y1, c, share3(s)), ppart(y2, c, share2(s))) = fz2(y1, y2, c, s).
+
+(* ---------- Unblinding and individual check ---------- *)
+fun ubl(bitstring, nonce) : bitstring.
+
+reduc forall y1:nonce, y2:nonce, cs:bitstring, b:nonce, r:nonce, s:skey;
+  versig(ubl(fz2(y1, y2, blc(cs, b), s), r),
+         wst(wsum(comm(y1), comm(y2)), r, b, pk(s)),
+         cs, pk(s)) = true.
+
+(* ---------- Aggregation of two records ---------- *)
+fun agg2(bitstring, bitstring, bitstring, bitstring) : bitstring.
+fun lin2(bitstring, bitstring, bitstring, bitstring) : bitstring.
+
+reduc forall ya1:nonce, ya2:nonce, cs1:bitstring, b1:nonce, r1:nonce,
+             yb1:nonce, yb2:nonce, cs2:bitstring, b2:nonce, r2:nonce,
+             o1:bitstring, o2:bitstring, s:skey;
+  veragg(agg2(o1, ubl(fz2(ya1, ya2, blc(cs1, b1), s), r1),
+              o2, ubl(fz2(yb1, yb2, blc(cs2, b2), s), r2)),
+         wst(wsum(comm(ya1), comm(ya2)), r1, b1, pk(s)), cs1,
+         wst(wsum(comm(yb1), comm(yb2)), r2, b2, pk(s)), cs2,
+         o1, o2, pk(s)) = true.
+
+(* ---------- Master secret ---------- *)
+free s : skey [private].
+
+(* ---------- Ledger tables ---------- *)
+table regDB(bitstring, spkey).
+table revoked(bitstring).
+table comDB(bitstring, bitstring).
+table usedSid(bitstring, bitstring).
+table usedL(bitstring).
+table localSig(bitstring, bitstring, bitstring, bitstring, tstamp, bitstring).
+
+(* ---------- Events ---------- *)
+event GatewayRequest(bitstring, bitstring).
+event HASigned(bitstring, bitstring, bitstring, bitstring).
+event GatewayFinalized(bitstring, bitstring, bitstring).
+event ContractAccepted(bitstring, bitstring, bitstring).
+event Compromised(bitstring).
+event UsedLInserted(bitstring, bitstring).
+
+(* ================= Gateway signing ================= *)
+let GatewaySign(skGw:sskey, pid:bitstring, T:pkey) =
+  new Mdat : bitstring;
+  new Nnc  : bitstring;
+  new ts   : tstamp;
+  new sidG : bitstring;
+  new saltG : bitstring;
+  let C  = H1((Mdat, saltG)) in
+  let L  = H1((pid, Nnc)) in
+  let mu = H1((C, pid, ts, L)) in
+  event GatewayRequest(pid, sidG);
+  out(ch, (pid, ts, sidG, setS, dsign((pid, ts, sidG, setS), skGw)));
+  in(ch, (ja:bitstring, w1:bitstring, jb:bitstring, w2:bitstring));
+  if ja <> jb then
+  get comDB(=sidG, =H3((ja, sidG, pid, w1))) in
+  get comDB(=sidG, =H3((jb, sidG, pid, w2))) in
+  let w = wsum(w1, w2) in
+  new rBl : nonce;
+  new bBl : nonce;
+  let ws = wst(w, rBl, bBl, T) in
+  let cs = H2((tagchal, ws, mu)) in
+  let c  = blc(cs, bBl) in
+  (* FIX 1: the gateway signs the blinded challenge *)
+  out(ch, (sidG, c, dsign((sidG, c), skGw)));
+  in(ch, (z1:bitstring, z2:bitstring));
+  let z  = combine(z1, z2) in
+  let sg = ubl(z, rBl) in
+  if versig(sg, ws, cs, T) = true then
+  event GatewayFinalized(pid, mu, L);
+  insert localSig(pid, sg, ws, C, ts, L).
+
+(* ================= Gateway aggregation ================= *)
+let GatewayAgg(skGw:sskey, pid:bitstring, T:pkey) =
+  get localSig(=pid, sg1, ws1, C1, ts1, L1) in
+  get localSig(=pid, sg2, ws2, C2, ts2, L2) suchthat L1 <> L2 in
+  let mu1 = H1((C1, pid, ts1, L1)) in
+  let mu2 = H1((C2, pid, ts2, L2)) in
+  let cs1 = H2((tagchal, ws1, mu1)) in
+  let cs2 = H2((tagchal, ws2, mu2)) in
+  let o1  = H2((tagagg, ws1, mu1, ws2, mu2, one)) in
+  let o2  = H2((tagagg, ws1, mu1, ws2, mu2, two)) in
+  let sagg = agg2(o1, sg1, o2, sg2) in
+  let h = H1((sagg, lin2(o1, ws1, o2, ws2), lin2(o1, cs1, o2, cs2))) in
+  (* FIX 2: the gateway signs its whole submission *)
+  let sub = (pid, sagg, ws1, C1, ts1, L1, ws2, C2, ts2, L2, h) in
+  out(ch, (pid, sagg, ws1, C1, ts1, L1, ws2, C2, ts2, L2, h, dsign(sub, skGw))).
+
+(* ================= Honest gateway ================= *)
+let HonestGateway(T:pkey) =
+  new skGw : sskey;
+  new IDgw : bitstring;
+  new rnGw : bitstring;
+  let pid = H1((IDgw, rnGw)) in
+  insert regDB(pid, spk(skGw));
+  out(ch, (pid, spk(skGw)));
+  ( (!GatewaySign(skGw, pid, T)) | (!GatewayAgg(skGw, pid, T)) ).
+
+(* ================= Corrupted gateway ================= *)
+let CompromisedGateway =
+  new skC : sskey;
+  new IDc : bitstring;
+  new rnC : bitstring;
+  let pidc = H1((IDc, rnC)) in
+  insert regDB(pidc, spk(skC));
+  event Compromised(pidc);
+  out(ch, (pidc, skC)).
+
+(* ================= Healthcare authority ================= *)
+let HA(j:bitstring, sj:skey) =
+  in(ch, (pid:bitstring, ts:tstamp, sidH:bitstring, ss:bitstring, sgr:bitstring));
+  get regDB(=pid, pku) in
+  get revoked(=pid) in 0 else
+  get usedSid(=j, =sidH) in 0 else
+  if dver(sgr, (pid, ts, sidH, ss), pku) = true then
+  insert usedSid(j, sidH);
+  new y : nonce;
+  let wj = comm(y) in
+  let comj = H3((j, sidH, pid, wj)) in
+  insert comDB(sidH, comj);
+  out(ch, (j, sidH, comj));
+  in(ch, =sidH);
+  out(ch, (j, sidH, wj));
+  (* FIX 1: accept the challenge only if the requesting gateway signed it *)
+  in(ch, (=sidH, c:bitstring, sgc:bitstring));
+  if dver(sgc, (sidH, c), pku) = true then
+  event HASigned(j, pid, sidH, c);
+  out(ch, ppart(y, c, sj)).
+
+(* ================= Smart contract ================= *)
+let Contract(T:pkey) =
+  in(ch, (pid:bitstring, sagg:bitstring,
+          ws1:bitstring, C1:bitstring, ts1:tstamp, L1:bitstring,
+          ws2:bitstring, C2:bitstring, ts2:tstamp, L2:bitstring,
+          h:bitstring, sgs:bitstring));
+  if L1 <> L2 then
+  get regDB(=pid, pkp) in
+  get revoked(=pid) in 0 else
+  (* FIX 2: the submission must be signed by the owner of pid *)
+  if dver(sgs, (pid, sagg, ws1, C1, ts1, L1, ws2, C2, ts2, L2, h), pkp) = true then
+  get usedL(=L1) in 0 else
+  get usedL(=L2) in 0 else
+  let mu1 = H1((C1, pid, ts1, L1)) in
+  let mu2 = H1((C2, pid, ts2, L2)) in
+  let cs1 = H2((tagchal, ws1, mu1)) in
+  let cs2 = H2((tagchal, ws2, mu2)) in
+  let o1  = H2((tagagg, ws1, mu1, ws2, mu2, one)) in
+  let o2  = H2((tagagg, ws1, mu1, ws2, mu2, two)) in
+  if veragg(sagg, ws1, cs1, ws2, cs2, o1, o2, T) = true then
+  let wagg = lin2(o1, ws1, o2, ws2) in
+  let cagg = lin2(o1, cs1, o2, cs2) in
+  if h = H1((sagg, wagg, cagg)) then
+  new nTx : bitstring;
+  event UsedLInserted(L1, nTx);
+  insert usedL(L1);
+  event UsedLInserted(L2, nTx);
+  insert usedL(L2);
+  event ContractAccepted(pid, mu1, L1);
+  event ContractAccepted(pid, mu2, L2).
+
+(* ================= Queries ================= *)
+axiom l:bitstring, n1:bitstring, n2:bitstring; event(UsedLInserted(l, n1)) && event(UsedLInserted(l, n2)) ==> n1 = n2.
+
+query attacker(s).
+query attacker(share2(s)).
+query attacker(share3(s)).
+
+query secret skGw.
+query secret rnGw.
+query secret Mdat.
+query secret rBl.
+query secret bBl.
+
+(* sanity check, expected FALSE *)
+query pid:bitstring, mu:bitstring, l:bitstring;
+  event(ContractAccepted(pid, mu, l)).
+
+(* an HA signs only in sessions requested by a registered gateway *)
+query j:bitstring, pid:bitstring, sid:bitstring, c:bitstring;
+  event(HASigned(j, pid, sid, c)) ==>
+  event(GatewayRequest(pid, sid)) || event(Compromised(pid)).
+
+(* accepted records come from the gateway that owns the PID *)
+query pid:bitstring, mu:bitstring, l:bitstring;
+  event(ContractAccepted(pid, mu, l)) ==>
+  event(GatewayFinalized(pid, mu, l)) || event(Compromised(pid)).
+
+(* threshold core, an honest HA took part in some session *)
+query pid:bitstring, mu:bitstring, l:bitstring, p2:bitstring, sid:bitstring, c:bitstring;
+  event(ContractAccepted(pid, mu, l)) ==>
+  event(HASigned(ha2, p2, sid, c)) || event(HASigned(ha3, p2, sid, c)).
+
+(* threshold for honest gateways, an honest HA signed in a session of that gateway *)
+query pid:bitstring, mu:bitstring, l:bitstring, sid:bitstring, c:bitstring;
+  event(ContractAccepted(pid, mu, l)) ==>
+  event(HASigned(ha2, pid, sid, c)) || event(HASigned(ha3, pid, sid, c))
+  || event(Compromised(pid)).
+
+(* replay resistance, each honest record accepted at most once *)
+query pid:bitstring, mu:bitstring, l:bitstring;
+  inj-event(ContractAccepted(pid, mu, l)) ==>
+  inj-event(GatewayFinalized(pid, mu, l)) || event(Compromised(pid)).
+
+(* ================= Main ================= *)
+process
+  let T = pk(s) in
+  out(ch, (T, pk(share1(s)), pk(share2(s)), pk(share3(s))));
+  out(ch, share1(s));
+  (   (!HonestGateway(T))
+    | (!CompromisedGateway)
+    | (!HA(ha2, share2(s)))
+    | (!HA(ha3, share3(s)))
+    | (!Contract(T)) )
